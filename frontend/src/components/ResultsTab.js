@@ -1,7 +1,16 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { fetchDocuments, fetchExtractionResults, fetchFullResult, chatWithDocument, fetchExtractionModels } from '../api';
 import ResizeHandle from './ResizeHandle';
 import RelationshipMap from './RelationshipMap';
+
+function formatRunModel(modelId) {
+  const shortId = (modelId || 'unknown-model').split('.').pop();
+  const claudeVersion = shortId.match(/^claude-(haiku|sonnet)-(\d+)-(\d+)(?:-\d{8})?/i);
+  if (claudeVersion) {
+    return `Claude ${claudeVersion[1]} ${claudeVersion[2]}.${claudeVersion[3]}`;
+  }
+  return shortId.replace(/-v\d.*/, '').replace(/-/g, ' ');
+}
 
 // ── Document browser sidebar ──────────────────────────────────────────────────
 function DocBrowser({ activeResult, onSelect }) {
@@ -10,26 +19,43 @@ function DocBrowser({ activeResult, onSelect }) {
   const [search, setSearch] = useState('');
   const [expandedDoc, setExpandedDoc] = useState(activeResult?.documentId || null);
   const [docResults, setDocResults] = useState({});
+  const [loadingDocResults, setLoadingDocResults] = useState({});
+  const [docResultErrors, setDocResultErrors] = useState({});
+  const requestedResults = useRef(new Set());
+  const inFlightResults = useRef(new Set());
 
   useEffect(() => {
     fetchDocuments().then(d => { setDocs(d); setLoading(false); }).catch(() => setLoading(false));
   }, []);
 
-  useEffect(() => {
-    if (activeResult?.documentId && !docResults[activeResult.documentId]) {
-      fetchExtractionResults(activeResult.documentId)
-        .then(r => setDocResults(prev => ({ ...prev, [activeResult.documentId]: r })))
-        .catch(() => {});
+  const loadDocResults = useCallback(async (docId, retry = false) => {
+    if (inFlightResults.current.has(docId) || (!retry && requestedResults.current.has(docId))) return;
+    requestedResults.current.add(docId);
+    inFlightResults.current.add(docId);
+    setLoadingDocResults(previous => ({ ...previous, [docId]: true }));
+    setDocResultErrors(previous => ({ ...previous, [docId]: '' }));
+    try {
+      const results = await fetchExtractionResults(docId);
+      setDocResults(previous => ({ ...previous, [docId]: results }));
+    } catch (error) {
+      setDocResultErrors(previous => ({ ...previous, [docId]: error.message }));
+    } finally {
+      inFlightResults.current.delete(docId);
+      setLoadingDocResults(previous => ({ ...previous, [docId]: false }));
     }
-  }, [activeResult?.documentId, docResults]);
+  }, []);
 
-  async function toggleDoc(docId) {
+  useEffect(() => {
+    if (activeResult?.documentId) {
+      setExpandedDoc(activeResult.documentId);
+      loadDocResults(activeResult.documentId);
+    }
+  }, [activeResult?.documentId, loadDocResults]);
+
+  function toggleDoc(docId) {
     if (expandedDoc === docId) { setExpandedDoc(null); return; }
     setExpandedDoc(docId);
-    if (!docResults[docId]) {
-      const results = await fetchExtractionResults(docId).catch(() => []);
-      setDocResults(prev => ({ ...prev, [docId]: results }));
-    }
+    loadDocResults(docId);
   }
 
   const filtered = docs.filter(d =>
@@ -47,39 +73,75 @@ function DocBrowser({ activeResult, onSelect }) {
         {!loading && filtered.length === 0 && <div style={{ padding:14, color:'#87928b', font:'10px DM Mono, monospace' }}>No documents found</div>}
         {filtered.map(doc => {
           const runs = docResults[doc.document_id] || [];
+          const hasLoadedRuns = Object.prototype.hasOwnProperty.call(docResults, doc.document_id);
+          const isLoadingRuns = loadingDocResults[doc.document_id];
+          const runError = docResultErrors[doc.document_id];
           const isExpanded = expandedDoc === doc.document_id;
+          const name = doc.doc_name || doc.filename;
+          const runsId = `doc-runs-${doc.document_id}`;
           return (
-            <div key={doc.document_id}>
-              <button onClick={() => toggleDoc(doc.document_id)}
-                style={{ width:'100%', padding:'10px 12px', border:0, borderBottom:'1px solid #edf0eb', background: isExpanded ? '#f0f5ef' : 'transparent', textAlign:'left', cursor:'pointer', display:'flex', flexDirection:'column', gap:3 }}>
-                <div style={{ font:'500 12px Fraunces, serif', color:'#183a30', overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap', maxWidth:'100%' }}>
-                  {doc.doc_name || doc.filename}
-                </div>
-                <div style={{ display:'flex', gap:5, flexWrap:'wrap' }}>
-                  <span style={{ font:'9px DM Mono, monospace', color:'#87928b' }}>{doc.total_pages} pages</span>
-                  {doc.doc_tag && <span style={{ padding:'1px 5px', background:'#f0ede5', borderRadius:3, font:'8px DM Mono, monospace', color:'#7a6a50' }}>{doc.doc_tag}</span>}
-                  {runs.length > 0 && <span style={{ padding:'1px 5px', background:'#e6f4e9', borderRadius:3, font:'8px DM Mono, monospace', color:'#2d6040' }}>{runs.length} run{runs.length > 1 ? 's' : ''}</span>}
-                </div>
+            <div className="doc-browser-item" key={doc.document_id}>
+              <button
+                type="button"
+                className={`doc-browser-document${isExpanded ? ' is-expanded' : ''}`}
+                aria-expanded={isExpanded}
+                aria-controls={runsId}
+                onClick={() => toggleDoc(doc.document_id)}
+              >
+                <span className="doc-browser-chevron" aria-hidden="true">{isExpanded ? '▾' : '▸'}</span>
+                <span className="doc-browser-document-copy">
+                  <span className="doc-browser-document-name">{name}</span>
+                  <span className="doc-browser-document-meta">
+                    <span>{doc.total_pages} pages</span>
+                    {doc.doc_tag && <span className="doc-browser-tag">{doc.doc_tag}</span>}
+                    {hasLoadedRuns && <span>{runs.length} run{runs.length === 1 ? '' : 's'}</span>}
+                  </span>
+                </span>
               </button>
-              {isExpanded && (
-                <div style={{ background:'#fafcf8', borderBottom:'1px solid #e5e9e2' }}>
-                  {runs.length === 0 && <div style={{ padding:'8px 14px', color:'#87928b', font:'9px DM Mono, monospace' }}>No extractions yet</div>}
-                  {runs.map(r => {
-                    const isActive = activeResult?.jobId === r.job_id;
-                    return (
-                      <button key={r.job_id} onClick={() => onSelect({ documentId: r.document_id, jobId: r.job_id })}
-                        style={{ width:'100%', padding:'8px 12px 8px 20px', border:0, borderBottom:'1px solid #edf0eb', background: isActive ? '#183a30' : 'transparent', textAlign:'left', cursor:'pointer', borderLeft: isActive ? '3px solid #d46a46' : '3px solid transparent' }}>
-                        <div style={{ font:'500 11px Fraunces, serif', color: isActive ? '#f9f6ee' : '#183a30' }}>
-                          {r.model_id.split('.').pop().replace(/-v\d.*/, '')}
-                        </div>
-                        <div style={{ font:'9px DM Mono, monospace', color: isActive ? '#9caf9f' : '#87928b', marginTop:2 }}>
-                          {r.evidence_count} ev · {r.entity_count} ent · {r.completed_at?.slice(0,10)}
-                        </div>
-                      </button>
-                    );
-                  })}
+              <div
+                className="doc-browser-runs"
+                id={runsId}
+                aria-label={`Extraction runs for ${name}`}
+                hidden={!isExpanded}
+              >
+                <div className="doc-browser-runs-heading">
+                  <span>Experiments for this document</span>
+                  {hasLoadedRuns && <span className="doc-browser-run-count">{runs.length}</span>}
                 </div>
-              )}
+                {isLoadingRuns && <div className="doc-browser-run-message" role="status">Loading extraction runs…</div>}
+                {runError && (
+                  <div className="doc-browser-run-error" role="alert">
+                    <span>{runError}</span>
+                    <button type="button" onClick={() => loadDocResults(doc.document_id, true)}>Retry</button>
+                  </div>
+                )}
+                {!isLoadingRuns && !runError && hasLoadedRuns && runs.length === 0 && (
+                  <div className="doc-browser-run-message">No extraction runs yet</div>
+                )}
+                {!isLoadingRuns && runs.map(r => {
+                  const isActive = activeResult?.jobId === r.job_id;
+                  const modelName = formatRunModel(r.model_id);
+                  const completedDate = r.completed_at?.slice(0, 10) || 'Completion date unavailable';
+                  return (
+                    <button
+                      type="button"
+                      key={r.job_id}
+                      className={`doc-browser-run${isActive ? ' is-active' : ''}`}
+                      aria-pressed={isActive}
+                      aria-label={`View run: ${modelName}, ${completedDate}`}
+                      onClick={() => onSelect({ documentId: r.document_id, jobId: r.job_id })}
+                    >
+                      <span className="doc-browser-run-branch" aria-hidden="true">└</span>
+                      <span className="doc-browser-run-copy">
+                        <span className="doc-browser-run-model">{modelName}</span>
+                        <span className="doc-browser-run-meta">
+                          {r.evidence_count ?? 0} evidence · {r.entity_count ?? 0} entities · {completedDate}
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           );
         })}

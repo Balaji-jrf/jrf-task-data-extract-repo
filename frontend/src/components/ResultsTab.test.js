@@ -94,3 +94,37 @@ test('resizes the document list with the keyboard', async () => {
 
   expect(separator).toHaveAttribute('aria-valuenow', '280');
 });
+
+test('shows extraction runs as expandable children of their document', async () => {
+  fetchDocuments.mockResolvedValue([{
+    document_id: 'doc-2',
+    doc_name: 'Annual report',
+    total_pages: 12,
+    doc_tag: 'Historical Document',
+  }]);
+  fetchExtractionModels.mockResolvedValue([]);
+  fetchExtractionResults.mockResolvedValue([{
+    document_id: 'doc-2',
+    job_id: 'job-claude',
+    model_id: 'us.anthropic.claude-haiku-4-5-20251001-v1:0',
+    evidence_count: 7,
+    entity_count: 4,
+    completed_at: '2026-11-30T12:00:00Z',
+  }]);
+
+  render(<ResultsTab />);
+  const documentRow = await screen.findByRole('button', { name: /Annual report/ });
+  expect(documentRow).toHaveAttribute('aria-expanded', 'false');
+  expect(document.getElementById(documentRow.getAttribute('aria-controls'))).toBeInTheDocument();
+
+  fireEvent.click(documentRow);
+
+  expect(documentRow).toHaveAttribute('aria-expanded', 'true');
+  expect(await screen.findByRole('button', { name: /View run: Claude haiku 4.5/ })).toHaveTextContent('7 evidence');
+  expect(screen.getByText('Experiments for this document')).toBeInTheDocument();
+
+  fireEvent.click(documentRow);
+
+  expect(documentRow).toHaveAttribute('aria-expanded', 'false');
+  expect(screen.queryByRole('button', { name: /View run: Claude haiku 4.5/ })).not.toBeInTheDocument();
+});
