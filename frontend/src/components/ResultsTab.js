@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { fetchDocuments, fetchExtractionResults, fetchFullResult, chatWithDocument, fetchExtractionModels } from '../api';
+import ResizeHandle from './ResizeHandle';
+import RelationshipMap from './RelationshipMap';
 
 // ── Document browser sidebar ──────────────────────────────────────────────────
 function DocBrowser({ activeResult, onSelect }) {
@@ -19,7 +21,7 @@ function DocBrowser({ activeResult, onSelect }) {
         .then(r => setDocResults(prev => ({ ...prev, [activeResult.documentId]: r })))
         .catch(() => {});
     }
-  }, [activeResult?.documentId]);
+  }, [activeResult?.documentId, docResults]);
 
   async function toggleDoc(docId) {
     if (expandedDoc === docId) { setExpandedDoc(null); return; }
@@ -96,7 +98,7 @@ function ChatPanel({ documentId, jobId, models }) {
 
   useEffect(() => { setMessages([]); }, [documentId, jobId]);
   useEffect(() => { bottomRef.current?.scrollIntoView({ behavior:'smooth' }); }, [messages]);
-  useEffect(() => { if (models.length && !modelId) setModelId(models[0].model_id); }, [models]);
+  useEffect(() => { if (models.length && !modelId) setModelId(models[0].model_id); }, [models, modelId]);
 
   async function send() {
     const q = input.trim();
@@ -343,22 +345,39 @@ function Entities({ entities }) {
 }
 
 // ── Relationships — grouped by subject ───────────────────────────────────────
-function Relationships({ relationships }) {
+function Relationships({ result }) {
   const [search, setSearch] = useState('');
-  if (!relationships?.length) return <div className="empty-state"><div className="empty-icon">🔗</div><p>No relationships extracted</p></div>;
+  const relationships = result.relationships || [];
+  const events = result.events || [];
+  const entities = result.entities || [];
+  if (!relationships.length && !events.length && !entities.length) return <div className="empty-state"><div className="empty-icon">🔗</div><p>No relationships, events, or entities extracted</p></div>;
   const filtered = relationships.filter(r =>
     !search || [r.subject, r.action, r.object, r.quotation].join(' ').toLowerCase().includes(search.toLowerCase())
+  );
+  const filteredEvents = events.filter(event =>
+    !search || [event.date, event.description, event.location, ...(event.actors || [])]
+      .join(' ').toLowerCase().includes(search.toLowerCase())
+  );
+  const filteredEntities = entities.filter(entity =>
+    !search || [entity.name, entity.entity_type, entity.description].join(' ').toLowerCase().includes(search.toLowerCase())
   );
   const bySubject = {};
   filtered.forEach(r => { if (!bySubject[r.subject]) bySubject[r.subject] = []; bySubject[r.subject].push(r); });
   return (
     <div>
+      <RelationshipMap
+        relationships={filtered}
+        events={filteredEvents}
+        entities={filteredEntities}
+        result={result}
+        search={search}
+      />
       <div style={{ display:'flex', gap:8, marginBottom:14, alignItems:'center' }}>
         <input style={{ padding:'6px 10px', border:'1px solid #d9e1d8', borderRadius:6, font:'11px DM Mono, monospace', color:'#183a30', background:'#fff', minWidth:220 }}
           placeholder="Search relationships…" value={search} onChange={e => setSearch(e.target.value)} />
-        <span style={{ color:'#87928b', font:'9px DM Mono, monospace' }}>{filtered.length} relationships</span>
+        <span style={{ color:'#87928b', font:'9px DM Mono, monospace' }}>{filtered.length} relationships · {filteredEvents.length} events</span>
       </div>
-      <div style={{ display:'grid', gap:12 }}>
+      {filtered.length > 0 && <div style={{ display:'grid', gap:12 }}>
         {Object.entries(bySubject).map(([subject, rels]) => (
           <div key={subject} style={{ border:'1px solid #e5e9e2', borderRadius:10, overflow:'hidden', background:'#fff' }}>
             <div style={{ padding:'10px 14px', background:'#f0f5ef', borderBottom:'1px solid #e5e9e2', display:'flex', alignItems:'center', gap:8 }}>
@@ -384,7 +403,10 @@ function Relationships({ relationships }) {
             </div>
           </div>
         ))}
-      </div>
+      </div>}
+      {!filtered.length && !filteredEvents.length && !filteredEntities.length && (
+        <div className="empty-state"><p>No matching relationships or events</p></div>
+      )}
     </div>
   );
 }
@@ -412,11 +434,6 @@ function Events({ events }) {
                   <span style={{ fontWeight:500 }}>{e.description}</span>
                   {e.location && <span style={{ color:'#708078', font:'11px DM Mono, monospace' }}> · 📍 {e.location}</span>}
                   {e.actors?.length > 0 && <span style={{ color:'#708078', font:'11px DM Mono, monospace' }}> · 👤 {e.actors.join(', ')}</span>}
-                  {e.quotation && (
-                    <blockquote style={{ margin:'5px 0 0', padding:'5px 10px', background:'#f8faf6', borderLeft:'2px solid #cdd4cd', color:'#4e6959', font:'11px/1.5 DM Mono, monospace', fontStyle:'italic', borderRadius:'0 5px 5px 0' }}>
-                      "{e.quotation}"
-                    </blockquote>
-                  )}
                 </li>
               ))}
             </ul>
@@ -471,6 +488,8 @@ export default function ResultsTab({ initialResult, onResultChange }) {
   const [activeTab, setActiveTab] = useState('overview');
   const [models, setModels] = useState([]);
   const [showChat, setShowChat] = useState(false);
+  const [documentSidebarWidth, setDocumentSidebarWidth] = useState(260);
+  const [chatPanelWidth, setChatPanelWidth] = useState(360);
 
   useEffect(() => { fetchExtractionModels().then(setModels).catch(() => {}); }, []);
 
@@ -494,15 +513,15 @@ export default function ResultsTab({ initialResult, onResultChange }) {
     themes:     <Themes themes={result.themes} />,
     evidence:   <Evidence evidence={result.evidence} />,
     entities:   <Entities entities={result.entities} />,
-    relations:  <Relationships relationships={result.relationships} />,
+    relations:  <Relationships result={result} />,
     events:     <Events events={result.events} />,
     governance: <Governance matrix={result.governance_matrix} />,
   } : {};
 
   return (
-    <div style={{ display:'grid', gridTemplateColumns:'260px 1fr', gap:0, marginTop:24, minHeight:'calc(100vh - 140px)', border:'1px solid #d9e1d8', borderRadius:12, overflow:'hidden', background:'#fff' }}>
+    <div className="results-layout" style={{ '--documents-width': `${documentSidebarWidth}px` }}>
       {/* Sidebar */}
-      <div style={{ borderRight:'1px solid #d9e1d8', background:'#fafaf7', display:'flex', flexDirection:'column', overflow:'hidden' }}>
+      <div className="results-sidebar">
         <div style={{ padding:'12px 14px', borderBottom:'1px solid #e5e9e2', flexShrink:0 }}>
           <p className="section-kicker" style={{ margin:0 }}>Processed Documents</p>
           <div style={{ font:'500 13px Fraunces, serif', color:'#183a30', marginTop:3 }}>Select a run to view</div>
@@ -511,9 +530,17 @@ export default function ResultsTab({ initialResult, onResultChange }) {
           <DocBrowser activeResult={activeResult} onSelect={handleSelect} />
         </div>
       </div>
+      <ResizeHandle
+        value={documentSidebarWidth}
+        min={210}
+        max={440}
+        onChange={setDocumentSidebarWidth}
+        label="Resize document list"
+        className="results-documents-resize"
+      />
 
       {/* Main content */}
-      <div style={{ display:'flex', flexDirection:'column', overflow:'hidden' }}>
+      <div className="results-main">
         {!activeResult && (
           <div className="empty-state" style={{ flex:1 }}>
             <div className="empty-icon">🔍</div>
@@ -548,8 +575,8 @@ export default function ResultsTab({ initialResult, onResultChange }) {
             {error && <div className="error-bar" style={{ margin:20 }}>{error}</div>}
 
             {result && (
-              <div style={{ display:'grid', gridTemplateColumns: showChat ? '1fr 360px' : '1fr', flex:1, minHeight:0, overflow:'hidden' }}>
-                <div style={{ overflow:'auto', padding:'0 18px 20px' }}>
+              <div className={`results-content${showChat ? ' has-chat' : ''}`} style={{ '--chat-width': `${chatPanelWidth}px` }}>
+                <div className="results-tab-content">
                   <div style={{ display:'flex', gap:3, borderBottom:'1px solid #d9d7cd', margin:'12px 0 16px', flexWrap:'wrap' }}>
                     {TABS.map(t => (
                       <button key={t.id} className={`tab${activeTab===t.id?' active':''}`} onClick={() => setActiveTab(t.id)}>{t.label}</button>
@@ -559,7 +586,19 @@ export default function ResultsTab({ initialResult, onResultChange }) {
                 </div>
 
                 {showChat && (
-                  <div style={{ borderLeft:'1px solid #d9e1d8', display:'flex', flexDirection:'column', overflow:'hidden' }}>
+                  <ResizeHandle
+                    value={chatPanelWidth}
+                    min={280}
+                    max={600}
+                    onChange={setChatPanelWidth}
+                    label="Resize document chat panel"
+                    reverse
+                    className="results-chat-resize"
+                  />
+                )}
+
+                {showChat && (
+                  <div className="results-chat-panel">
                     <div style={{ padding:'10px 14px', borderBottom:'1px solid #e5e9e2', background:'#f8faf6', flexShrink:0 }}>
                       <div style={{ font:'500 13px Fraunces, serif', color:'#183a30' }}>Chat with Document</div>
                       <div style={{ color:'#87928b', font:'9px DM Mono, monospace', marginTop:2 }}>Evidence-grounded answers</div>

@@ -1,0 +1,96 @@
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import ResultsTab from './ResultsTab';
+import { fetchDocuments, fetchExtractionModels, fetchExtractionResults, fetchFullResult, fetchSourceDocument } from '../api';
+
+jest.mock('../api', () => ({
+  chatWithDocument: jest.fn(),
+  fetchDocuments: jest.fn(),
+  fetchExtractionModels: jest.fn(),
+  fetchExtractionResults: jest.fn(),
+  fetchFullResult: jest.fn(),
+  fetchSourceDocument: jest.fn(),
+}));
+
+beforeAll(() => {
+  Element.prototype.scrollIntoView = jest.fn();
+});
+
+test('shows interactive relationship and event details with source-page preview', async () => {
+  fetchDocuments.mockResolvedValue([{ document_id: 'doc-1', doc_name: 'Historical report' }]);
+  fetchExtractionModels.mockResolvedValue([]);
+  fetchExtractionResults.mockResolvedValue([]);
+  fetchSourceDocument.mockResolvedValue({ s3_presigned_url: 'https://source.example/report.pdf?token=test' });
+  fetchFullResult.mockResolvedValue({
+    document_id: 'doc-1',
+    doc_name: 'Historical report',
+    ocr_filename: 'report.pdf',
+    model_id: 'us.anthropic.claude-sonnet-4-6',
+    relationships: [{
+      rel_id: 'R0001',
+      subject: 'District officer',
+      action: 'authorized repairs to',
+      object: 'Kere tank',
+      quotation: 'The district officer authorized repairs to the Kere tank.',
+      page: 4,
+    }],
+    events: [{
+      event_id: 'EV0001',
+      date: '1892',
+      description: 'Tank repairs were authorized',
+      actors: ['District officer'],
+      location: 'Kere',
+      page: 4,
+    }],
+  });
+
+  const { container } = render(<ResultsTab initialResult={{ documentId: 'doc-1', jobId: 'job-1' }} />);
+  await waitFor(() => expect(fetchFullResult).toHaveBeenCalledWith('doc-1', 'job-1'));
+  fireEvent.click(await screen.findByRole('button', { name: 'Relationships' }));
+
+  expect(screen.getByRole('group', { name: 'Interactive graph of extracted relationships and dated events' })).toBeInTheDocument();
+  expect(screen.getAllByText('District officer').length).toBeGreaterThan(0);
+  expect(screen.getAllByText('1892').length).toBeGreaterThan(0);
+
+  const entityNode = screen.getByRole('button', { name: 'Entity: District officer' });
+  fireEvent.mouseEnter(entityNode);
+  expect(screen.getByRole('complementary', { name: 'Selected entity or event details' }))
+    .toHaveTextContent('Hover preview · click to pin');
+  expect(screen.getByRole('complementary', { name: 'Selected entity or event details' }))
+    .toHaveTextContent('authorized repairs to');
+  fireEvent.click(entityNode);
+  const detailsPanel = screen.getByRole('complementary', { name: 'Selected entity or event details' });
+  expect(detailsPanel).toHaveTextContent('Selected · pinned');
+  expect(detailsPanel).toHaveTextContent('authorized repairs to');
+  fireEvent.mouseLeave(container.querySelector('.relationship-workspace'));
+  expect(detailsPanel).toHaveTextContent('Selected · pinned');
+  const detailResize = screen.getByRole('separator', { name: 'Resize relationship details panel' });
+  fireEvent.keyDown(detailResize, { key: 'ArrowLeft' });
+  expect(detailResize).toHaveAttribute('aria-valuenow', '370');
+  fireEvent.click(screen.getAllByRole('button', { name: /View source page 4, R0001/ })[0]);
+
+  expect(fetchSourceDocument).toHaveBeenCalledWith('doc-1');
+  expect(await screen.findByTitle('report.pdf page 4')).toHaveAttribute(
+    'src',
+    'https://source.example/report.pdf?token=test#page=4',
+  );
+
+  fireEvent.click(screen.getByRole('button', { name: /Event: 1892: Tank repairs were authorized/ }));
+  expect(screen.getByRole('complementary', { name: 'Selected entity or event details' })).toHaveTextContent('Involved: District officer');
+  fireEvent.click(screen.getByRole('button', { name: '💬 Chat' }));
+  const chatResize = screen.getByRole('separator', { name: 'Resize document chat panel' });
+  fireEvent.keyDown(chatResize, { key: 'ArrowLeft' });
+  expect(chatResize).toHaveAttribute('aria-valuenow', '380');
+});
+
+test('resizes the document list with the keyboard', async () => {
+  fetchDocuments.mockResolvedValue([]);
+  fetchExtractionModels.mockResolvedValue([]);
+  fetchExtractionResults.mockResolvedValue([]);
+
+  render(<ResultsTab />);
+  await screen.findByText('No documents found');
+  const separator = screen.getByRole('separator', { name: 'Resize document list' });
+  fireEvent.keyDown(separator, { key: 'ArrowRight' });
+
+  expect(separator).toHaveAttribute('aria-valuenow', '280');
+});

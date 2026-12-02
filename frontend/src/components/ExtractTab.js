@@ -20,9 +20,11 @@ export default function ExtractTab({ onResultReady }) {
   const [tagFilter, setTagFilter]   = useState('Historical Document');
   const [docSearch, setDocSearch]   = useState('');
   const [selectedDoc, setSelectedDoc] = useState(null);
+  const [selectedDocs, setSelectedDocs] = useState([]);
   const [selectedModel, setSelectedModel] = useState('');
   const [prevResults, setPrevResults] = useState([]);
   const [status, setStatus]         = useState('');
+  const [batchStatuses, setBatchStatuses] = useState({});
   const [error, setError]           = useState('');
   const [running, setRunning]       = useState(false);
 
@@ -41,6 +43,7 @@ export default function ExtractTab({ onResultReady }) {
   }, [selectedDoc]);
 
   const tagOptions = getTagOptions(allDocs);
+  const currentModel = models.find(model => model.model_id === selectedModel);
 
   const visibleDocs = allDocs.filter(d => {
     const tag = d.doc_tag?.trim() || '';
@@ -49,24 +52,73 @@ export default function ExtractTab({ onResultReady }) {
     return matchTag && matchSearch;
   });
 
+  function toggleDocument(doc) {
+    const alreadySelected = selectedDocs.some(item => item.document_id === doc.document_id);
+    if (!alreadySelected && selectedDocs.length >= 4) {
+      setError('Select up to four documents per extraction batch.');
+      return;
+    }
+
+    setSelectedDoc(doc);
+    setError('');
+    setSelectedDocs(current => alreadySelected
+      ? current.filter(item => item.document_id !== doc.document_id)
+      : [...current, doc]);
+  }
+
   async function handleExtract() {
-    if (!selectedDoc || !selectedModel) return;
-    setRunning(true); setError(''); setStatus('Queuing extraction job…');
+    if (!selectedDocs.length || !selectedModel) return;
+    const docsToRun = [...selectedDocs];
+    setRunning(true); setError(''); setStatus('Queuing extraction jobs…');
+    setBatchStatuses({});
     try {
-      const { job_id } = await startExtraction(selectedDoc.document_id, selectedModel);
-      setStatus(`Job started · ${job_id.slice(0, 8)}…`);
-      const job = await pollJobUntilDone(job_id, (s, elapsed) =>
-        setStatus(`${s} · ${elapsed}s elapsed`)
-      );
-      if (job.status === 'completed') {
-        setStatus('✓ Extraction complete');
+      const queued = await Promise.all(docsToRun.map(async doc => {
+        try {
+          const job = await startExtraction(doc.document_id, selectedModel);
+          setBatchStatuses(current => ({ ...current, [doc.document_id]: 'Queued' }));
+          return { doc, job, error: null };
+        } catch (e) {
+          setBatchStatuses(current => ({ ...current, [doc.document_id]: `Failed: ${e.message}` }));
+          return { doc, job: null, error: `${doc.document_id.slice(0, 12)}: ${e.message}` };
+        }
+      }));
+      const jobs = queued.filter(item => item.job);
+      const completed = await Promise.all(jobs.map(async ({ doc, job }) => {
+        try {
+          const finalJob = await pollJobUntilDone(job.job_id, (s, elapsed) => {
+            setBatchStatuses(current => ({
+              ...current,
+              [doc.document_id]: `${s} · ${elapsed}s`,
+            }));
+          });
+          if (finalJob.status !== 'completed') {
+            setBatchStatuses(current => ({
+              ...current,
+              [doc.document_id]: `Failed: ${finalJob.error || 'unknown error'}`,
+            }));
+            return { result: null, error: `${doc.document_id.slice(0, 12)}: ${finalJob.error || 'unknown error'}` };
+          }
+          setBatchStatuses(current => ({ ...current, [doc.document_id]: 'Complete' }));
+          return { result: { documentId: doc.document_id, jobId: job.job_id }, error: null };
+        } catch (e) {
+          setBatchStatuses(current => ({ ...current, [doc.document_id]: `Failed: ${e.message}` }));
+          return { result: null, error: `${doc.document_id.slice(0, 12)}: ${e.message}` };
+        }
+      }));
+      const successful = completed.map(item => item.result).filter(Boolean);
+      const failures = [
+        ...queued.map(item => item.error).filter(Boolean),
+        ...completed.map(item => item.error).filter(Boolean),
+      ];
+      setStatus(`${successful.length} of ${docsToRun.length} document extractions completed.`);
+      if (failures.length || successful.length < docsToRun.length) {
+        setError(failures.length ? failures.join(' · ') : 'One or more document jobs did not complete.');
+      }
+      if (selectedDoc && successful.some(item => item.documentId === selectedDoc.document_id)) {
         const results = await fetchExtractionResults(selectedDoc.document_id);
         setPrevResults(results);
-        onResultReady?.(selectedDoc.document_id, job.job_id);
-      } else {
-        setError(`Extraction failed: ${job.error || 'unknown error'}`);
-        setStatus('');
       }
+      if (successful.length) onResultReady?.(successful[0].documentId, successful[0].jobId);
     } catch (e) {
       setError(e.message); setStatus('');
     } finally {
@@ -79,7 +131,7 @@ export default function ExtractTab({ onResultReady }) {
       <div className="page-head">
         <p className="section-kicker">Step 1 — Select &amp; Extract</p>
         <h2>Historical Document Extraction</h2>
-        <p>Select a document, choose a Bedrock model, and run the unified extraction pipeline. One model call per chunk — themes, evidence, entities, relationships, events, and governance extracted together.</p>
+        <p>Select a document, choose a Bedrock model, and run the unified extraction pipeline. One model call per chunk, with up to four chunks processed concurrently — themes, evidence, entities, relationships, events, and governance extracted together.</p>
       </div>
 
       {error && <div className="error-bar">{error} <button style={{ float:'right', border:0, background:'transparent', cursor:'pointer', color:'#963e32' }} onClick={() => setError('')}>✕</button></div>}
@@ -117,62 +169,81 @@ export default function ExtractTab({ onResultReady }) {
               </div>
             )}
             {visibleDocs.map(doc => (
-              <div
+              <label
                 key={doc.document_id}
-                className={`doc-item${selectedDoc?.document_id === doc.document_id ? ' selected' : ''}`}
-                onClick={() => setSelectedDoc(doc)}
+                className={`doc-item${selectedDocs.some(item => item.document_id === doc.document_id) ? ' selected' : ''}`}
+                style={{ flexDirection:'row', alignItems:'flex-start', cursor:'pointer' }}
               >
-                <div className="doc-item-name">{doc.doc_name || doc.filename}</div>
-                <div style={{ display:'flex', gap:6, marginTop:3, flexWrap:'wrap' }}>
-                  <span className="doc-item-meta">{doc.total_pages} pages</span>
-                  {doc.doc_tag && <span className="doc-item-tag">{doc.doc_tag}</span>}
+                <input
+                  type="checkbox"
+                  checked={selectedDocs.some(item => item.document_id === doc.document_id)}
+                  onChange={() => toggleDocument(doc)}
+                  aria-label={`Select ${doc.doc_name || doc.filename}`}
+                />
+                <div style={{ minWidth:0 }}>
+                  <div className="doc-item-name">{doc.doc_name || doc.filename}</div>
+                  <div style={{ display:'flex', gap:6, marginTop:3, flexWrap:'wrap' }}>
+                    <span className="doc-item-meta">{doc.total_pages} pages</span>
+                    {doc.doc_tag && <span className="doc-item-tag">{doc.doc_tag}</span>}
+                    {batchStatuses[doc.document_id] && (
+                      <span className="doc-item-meta">{batchStatuses[doc.document_id]}</span>
+                    )}
+                  </div>
                 </div>
-              </div>
+              </label>
             ))}
           </div>
         </div>
 
-        {/* ── Right: model + run ── */}
+        {/* ── Right: run controls ── */}
         <div style={{ display:'grid', gap:14 }}>
           <div className="card">
-            <div className="card-head"><h3>Bedrock Model</h3><span>Converse API</span></div>
+            <div className="card-head"><h3>Run Extraction</h3><span>Converse API</span></div>
             <div className="card-body">
-              <div className="model-list">
-                {models.map(m => (
-                  <label key={m.model_id} className={`model-item${selectedModel === m.model_id ? ' selected' : ''}`}>
-                    <input type="radio" name="model" value={m.model_id}
-                      checked={selectedModel === m.model_id}
-                      onChange={() => setSelectedModel(m.model_id)} />
-                    <div>
-                      <div className="model-item-name">{m.label}</div>
-                      <div className="model-item-id">{m.model_id}</div>
-                    </div>
-                  </label>
+              <label htmlFor="extraction-model" style={{ display:'block', color:'#708078', font:'9px DM Mono, monospace', textTransform:'uppercase', marginBottom:6 }}>
+                Bedrock Model
+              </label>
+              <select
+                id="extraction-model"
+                aria-label="Bedrock Model"
+                value={selectedModel}
+                onChange={event => setSelectedModel(event.target.value)}
+                disabled={running}
+                style={{ width:'100%', padding:'9px 10px', border:'1px solid #d9e1d8', borderRadius:7, background:'#fff', color:'#183a30', font:'11px DM Mono, monospace' }}
+              >
+                {models.map(model => (
+                  <option key={model.model_id} value={model.model_id}>
+                    {model.label} · {model.region}
+                  </option>
                 ))}
-              </div>
-            </div>
-          </div>
-
-          <div className="card">
-            <div className="card-head"><h3>Run Extraction</h3></div>
-            <div className="card-body">
-              {selectedDoc ? (
+              </select>
+              {currentModel?.availability_note && (
+                <div role="status" style={{ color:'#963e32', font:'9px/1.5 DM Mono, monospace', marginTop:6 }}>
+                  {currentModel.availability_note}
+                </div>
+              )}
+              <div style={{ height:1, background:'#e5e9e2', margin:'14px 0' }} />
+              {selectedDocs.length > 0 ? (
                 <div style={{ marginBottom:14, padding:'10px 12px', background:'#f0f5ef', borderRadius:8 }}>
-                  <div style={{ font:'500 14px Fraunces, serif', color:'#183a30' }}>{selectedDoc.doc_name || selectedDoc.filename}</div>
-                  <div style={{ color:'#87928b', font:'9px DM Mono, monospace', marginTop:3 }}>
-                    {selectedDoc.total_pages} pages · {selectedDoc.document_id.slice(0,16)}…
+                  <div style={{ font:'500 13px Fraunces, serif', color:'#183a30' }}>
+                    {selectedDocs.length} document{selectedDocs.length === 1 ? '' : 's'} selected
                   </div>
+                  {selectedDocs.map(doc => (
+                    <div key={doc.document_id} style={{ color:'#87928b', font:'9px DM Mono, monospace', marginTop:5 }}>
+                      {doc.doc_name || doc.filename} · {doc.total_pages} pages
+                    </div>
+                  ))}
                 </div>
               ) : (
-                <div style={{ color:'#87928b', font:'11px DM Mono, monospace', marginBottom:14 }}>← Select a document</div>
+                <div style={{ color:'#87928b', font:'11px DM Mono, monospace', marginBottom:14 }}>← Select up to four documents</div>
               )}
-              <button className="btn-primary" disabled={!selectedDoc || !selectedModel || running}
+              <button className="btn-primary" disabled={!selectedDocs.length || !selectedModel || running}
                 onClick={handleExtract} style={{ width:'100%', textAlign:'center' }}>
                 {running && <span className="spinner" />}
-                {running ? 'Extracting…' : '▶ Run Extraction Pipeline'}
+                {running ? 'Extracting…' : `▶ Extract ${selectedDocs.length || ''} document${selectedDocs.length === 1 ? '' : 's'}`}
               </button>
               <div style={{ marginTop:10, color:'#87928b', font:'9px DM Mono, monospace', lineHeight:1.6 }}>
-                Single Bedrock call per chunk · themes + evidence + entities + relationships + events + governance
+                Up to four documents per batch · each gets its own results and job status
               </div>
             </div>
           </div>

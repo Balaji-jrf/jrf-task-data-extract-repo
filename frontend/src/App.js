@@ -1,8 +1,9 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import './App.css';
 import ExtractTab from './components/ExtractTab';
 import ResultsTab from './components/ResultsTab';
 import CompareTab from './components/CompareTab';
+import QATab from './components/QATab';
 
 function loadLastViewed() {
   try { return JSON.parse(localStorage.getItem('jrf_last_result') || 'null'); }
@@ -33,6 +34,7 @@ export default function App() {
           <button className={`tab${tab === 'results' ? ' active' : ''}`} onClick={() => setTab('results')}>
             Results {lastResult && <span className="badge">✓</span>}
           </button>
+          <button className={`tab${tab === 'qa' ? ' active' : ''}`} onClick={() => setTab('qa')}>Research Q&amp;A</button>
           <button className={`tab${tab === 'compare' ? ' active' : ''}`} onClick={() => setTab('compare')}>Compare Models</button>
         </nav>
         <div className="topbar-user">
@@ -41,6 +43,7 @@ export default function App() {
       </header>
 
       {tab === 'extract' && <ExtractTab onResultReady={handleResultReady} />}
+      {tab === 'qa' && <QATab />}
       {tab === 'results' && <ResultsTab initialResult={lastResult} onResultChange={(v) => {
         setLastResult(v);
         try { localStorage.setItem('jrf_last_result', JSON.stringify(v)); } catch {}

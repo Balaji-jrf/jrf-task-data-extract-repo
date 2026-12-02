@@ -26,6 +26,7 @@ from decimal import Decimal
 
 import boto3
 import urllib.request
+from botocore.exceptions import ClientError
 
 from extraction_chunker import chunk_ocr
 from extraction_models import DEFAULT_MODEL_ID, get_model, list_models
@@ -181,25 +182,28 @@ def _run_async(job_id: str, document_id: str, model_id: str, auth_token: str | N
 
 CHAT_SYSTEM = """You are a historical research assistant for the BREATHE project.
 Answer the researcher's question using ONLY the provided extracted evidence.
-For each claim, cite the evidence_id and page number inline like [E0012, p.4].
+For each claim, cite the document ID, evidence ID, and page inline.
 If evidence is insufficient, clearly state that — do not guess.
 Be specific: name actors, places, dates, and institutions from the evidence.
 Return a JSON object:
 {
   "answer": "your answer with inline citations",
   "key_facts": ["fact 1", "fact 2"],
-  "cited_evidence_ids": ["E0001", "E0002"],
+  "citations": [
+    {
+      "document_id": "exact source document ID",
+      "document_name": "source document title",
+      "evidence_id": "E0001",
+      "page": 1,
+      "quotation": "exact source quotation"
+    }
+  ],
   "entities_mentioned": ["name1"],
   "confidence": "high|medium|low|insufficient_evidence"
 }"""
 
 
-def _chat_against_result(question: str, result: dict, model_id: str) -> dict:
-    evidence = result.get("evidence", [])
-    entities = result.get("entities", [])
-    relationships = result.get("relationships", [])
-
-    # Keyword relevance ranking
+def _chat_against_results(question: str, results: list[dict], model_id: str) -> dict:
     q_words = set(re.findall(r"\w+", question.lower()))
     q_words -= {"what", "who", "when", "where", "how", "did", "was", "were",
                  "the", "a", "an", "of", "in", "to", "and", "or", "is", "are"}
@@ -208,28 +212,76 @@ def _chat_against_result(question: str, result: dict, model_id: str) -> dict:
         words = set(re.findall(r"\w+", text.lower()))
         return len(q_words & words)
 
-    top_ev = sorted(evidence,
-                    key=lambda e: score(e.get("statement", "") + " " + e.get("quotation", "")),
-                    reverse=True)[:20]
-    top_rel = sorted(relationships,
-                     key=lambda r: score(r.get("subject", "") + " " + r.get("object", "")),
-                     reverse=True)[:8]
+    context_parts = []
+    citation_sources = {}
+    for result in results:
+        document_id = str(result.get("document_id") or "")
+        document_name = str(result.get("doc_name") or result.get("ocr_filename") or document_id)
+        evidence = result.get("evidence", [])
+        relationships = result.get("relationships", [])
+        events = result.get("events", [])
+        entities = result.get("entities", [])
 
-    ev_text = "\n".join(
-        f"[{e['evidence_id']} | p.{e['page']} | {e['theme_id']}] "
-        f"{e['statement']}\n  Quote: \"{e['quotation']}\""
-        for e in top_ev
-    )
-    rel_text = "\n".join(
-        f"[{r['rel_id']} | p.{r['page']}] {r['subject']} → {r['action']} → {r['object']}"
-        for r in top_rel
-    )
-    ent_text = ", ".join(e["name"] for e in entities[:25])
+        top_evidence = sorted(
+            evidence,
+            key=lambda item: score(item.get("statement", "") + " " + item.get("quotation", "")),
+            reverse=True,
+        )[:8]
+        top_relationships = sorted(
+            relationships,
+            key=lambda item: score(
+                item.get("subject", "") + " " + item.get("action", "") + " " + item.get("object", "")
+            ),
+            reverse=True,
+        )[:5]
+        top_events = sorted(
+            events,
+            key=lambda item: score(
+                item.get("description", "") + " " + " ".join(item.get("actors", []))
+            ),
+            reverse=True,
+        )[:4]
 
-    user_text = (f"QUESTION: {question}\n\n"
-                 f"EVIDENCE:\n{ev_text}\n\n"
-                 f"RELATIONSHIPS:\n{rel_text}\n\n"
-                 f"KNOWN ENTITIES: {ent_text}")
+        evidence_text = []
+        for item in top_evidence:
+            evidence_id = str(item.get("evidence_id") or "")
+            if evidence_id:
+                citation_sources[(document_id, evidence_id)] = {
+                    "document_id": document_id,
+                    "document_name": document_name,
+                    "evidence_id": evidence_id,
+                    "page": item.get("page"),
+                    "quotation": item.get("quotation", ""),
+                    "theme_id": item.get("theme_id", ""),
+                }
+            evidence_text.append(
+                f"[{document_id}:{evidence_id} | p.{item.get('page')} | {item.get('theme_id', '')}] "
+                f"{item.get('statement', '')}\n  Quote: \"{item.get('quotation', '')}\""
+            )
+
+        relationship_text = [
+            f"[{document_id} | p.{item.get('page')}] {item.get('subject', '')} "
+            f"→ {item.get('action', '')} → {item.get('object', '')} "
+            f"| Quote: \"{item.get('quotation', '')}\""
+            for item in top_relationships
+        ]
+        event_text = [
+            f"[{document_id} | {item.get('date') or 'undated'} | p.{item.get('page')}] "
+            f"{item.get('description', '')}; actors: {', '.join(item.get('actors') or [])}; "
+            f"location: {item.get('location') or 'unspecified'}; "
+            f"Quote: \"{item.get('quotation', '')}\""
+            for item in top_events
+        ]
+        entity_text = ", ".join(item.get("name", "") for item in entities[:20])
+        context_parts.append(
+            f"DOCUMENT: {document_name} (ID: {document_id})\n"
+            f"EVIDENCE:\n{chr(10).join(evidence_text) or 'No extracted evidence.'}\n"
+            f"RELATIONSHIPS:\n{chr(10).join(relationship_text) or 'No extracted relationships.'}\n"
+            f"EVENTS:\n{chr(10).join(event_text) or 'No extracted events.'}\n"
+            f"KNOWN ENTITIES: {entity_text}"
+        )
+
+    user_text = f"QUESTION: {question}\n\n" + "\n\n---\n\n".join(context_parts)
 
     raw = _converse(model_id, CHAT_SYSTEM, user_text, max_tokens=2000)
 
@@ -244,11 +296,27 @@ def _chat_against_result(question: str, result: dict, model_id: str) -> dict:
         try:
             obj = json.loads(cleaned[s:e + 1])
             if isinstance(obj, dict):
+                valid_citations = []
+                for citation in obj.get("citations", []):
+                    if not isinstance(citation, dict):
+                        continue
+                    key = (
+                        str(citation.get("document_id") or ""),
+                        str(citation.get("evidence_id") or ""),
+                    )
+                    source = citation_sources.get(key)
+                    if source and str(citation.get("page")) == str(source["page"]):
+                        valid_citations.append(source)
+                obj["citations"] = valid_citations
+                obj["cited_evidence_ids"] = [
+                    f"{citation['document_id']}:{citation['evidence_id']}"
+                    for citation in valid_citations
+                ]
                 return obj
         except json.JSONDecodeError:
             pass
-    return {"answer": raw, "key_facts": [], "cited_evidence_ids": [],
-            "entities_mentioned": [], "confidence": "low"}
+    return {"answer": raw, "key_facts": [], "citations": [],
+            "cited_evidence_ids": [], "entities_mentioned": [], "confidence": "low"}
 
 
 def _load_result_from_s3(document_id: str, job_id: str | None) -> dict | None:
@@ -343,26 +411,73 @@ def lambda_handler(event, context):
     # POST /api/extraction/chat
     if method == "POST" and raw_path.rstrip("/").endswith("/api/extraction/chat"):
         try:
-            body        = _parse_body(event)
-            question    = (body.get("question") or "").strip()
-            document_id = (body.get("document_id") or "").strip()
-            job_id      = (body.get("job_id") or "").strip() or None
-            model_id    = (body.get("model_id") or DEFAULT_MODEL_ID).strip()
+            body = _parse_body(event)
+            question = (body.get("question") or "").strip()
+            model_id = (body.get("model_id") or DEFAULT_MODEL_ID).strip()
             if not question:
                 return _resp(400, {"detail": "question is required"})
-            if not document_id:
-                return _resp(400, {"detail": "document_id is required"})
+
+            refs = body.get("documents")
+            if refs is None:
+                refs = [{
+                    "document_id": body.get("document_id"),
+                    "job_id": body.get("job_id"),
+                }]
+            if not isinstance(refs, list) or not refs:
+                return _resp(400, {"detail": "documents must contain 1 to 4 document references"})
+            if len(refs) > 4:
+                return _resp(400, {"detail": "A research question can include at most 4 documents"})
+
+            document_refs = []
+            seen_document_ids = set()
+            for ref in refs:
+                if not isinstance(ref, dict):
+                    return _resp(400, {"detail": "Each document reference must be an object"})
+                document_id = str(ref.get("document_id") or "").strip()
+                job_id = str(ref.get("job_id") or "").strip() or None
+                if not document_id:
+                    return _resp(400, {"detail": "Each document reference needs a document_id"})
+                if document_id not in seen_document_ids:
+                    document_refs.append({"document_id": document_id, "job_id": job_id})
+                    seen_document_ids.add(document_id)
+            if not document_refs:
+                return _resp(400, {"detail": "At least one unique document is required"})
+
             try:
                 get_model(model_id)
             except ValueError as e:
                 return _resp(400, {"detail": str(e)})
 
-            result = _load_result_from_s3(document_id, job_id)
-            if not result:
-                return _resp(404, {"detail": "No extraction result found. Run extraction first."})
+            results = []
+            for ref in document_refs:
+                result = _load_result_from_s3(ref["document_id"], ref["job_id"])
+                if not result:
+                    return _resp(404, {
+                        "detail": f"No extraction result found for document {ref['document_id']}. Run extraction first.",
+                        "document_id": ref["document_id"],
+                    })
+                result.setdefault("document_id", ref["document_id"])
+                results.append(result)
 
-            answer = _chat_against_result(question, result, model_id)
-            return _resp(200, {"document_id": document_id, "question": question,
+            try:
+                answer = _chat_against_results(question, results, model_id)
+            except ClientError as exc:
+                code = exc.response.get("Error", {}).get("Code", "BedrockError")
+                message = exc.response.get("Error", {}).get("Message", "")
+                LOGGER.exception("Bedrock chat invocation failed")
+                if "INVALID_PAYMENT_INSTRUMENT" in message:
+                    return _resp(503, {
+                        "detail": "AWS Marketplace payment validation is blocking this Bedrock model. Update the account payment instrument."
+                    })
+                return _resp(502, {"detail": f"Bedrock model invocation failed ({code})."})
+            return _resp(200, {
+                               "document_id": document_refs[0]["document_id"],
+                               "documents": [{
+                                   "document_id": result["document_id"],
+                                   "document_name": result.get("doc_name") or result.get("ocr_filename") or result["document_id"],
+                                   "job_id": result.get("job_id"),
+                               } for result in results],
+                               "question": question,
                                "model_id": model_id, **answer})
         except Exception:
             LOGGER.exception("Chat request failed")

@@ -21,6 +21,7 @@ import logging
 import math
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import boto3
@@ -57,6 +58,9 @@ THEME_STATUSES = {"PRESENT", "PARTIAL", "LIMITED", "NOT_FOUND", "UNCERTAIN"}
 _THEME_LIST = "\n".join(f"{t['id']}: {t['name']}" for t in RESEARCH_THEMES)
 
 _bedrock_clients: dict[str, Any] = {}
+MAX_PARALLEL_CHUNKS = int(os.environ.get("EXTRACTION_MAX_CONCURRENCY", "4"))
+if not 1 <= MAX_PARALLEL_CHUNKS <= 8:
+    raise ValueError("EXTRACTION_MAX_CONCURRENCY must be between 1 and 8")
 
 
 def _bedrock(region: str):
@@ -85,7 +89,6 @@ def _converse(model_id: str, system_text: str, user_text: str, max_tokens: int =
                 inferenceConfig={
                     "maxTokens": min(max_tokens, cfg["max_tokens"]),
                     "temperature": 0.1,
-                    "topP": 0.9,
                 },
             )
             content = resp["output"]["message"]["content"]
@@ -162,7 +165,7 @@ Return ONLY this JSON object (no markdown, no preamble):
   ],
   "events": [
     {{
-      "description": "2-3 sentence description of what happened, who was involved, and what changed or was decided",
+      "description": "exact verbatim source wording for this event (same text as quotation)",
       "date": "specific date or period when the event occurred — NOT the publication date",
       "actors": ["name of person or institution involved"],
       "location": "specific place name or null",
@@ -179,7 +182,11 @@ Return ONLY this JSON object (no markdown, no preamble):
 }}
 
 RULES:
-- quotation fields must be copied EXACTLY verbatim from the OCR text — never paraphrase or summarise
+- every relationship and event must have a non-empty quotation copied EXACTLY from the OCR text
+- quotation fields are required strings — never use null, an empty string, a paraphrase, or a summary
+- omit any relationship or event if you cannot copy an exact 8-30 word quotation from the OCR text
+- do not add a purpose, significance, cause, or consequence unless the source states it
+- event descriptions must be exact source quotations, not model-written summaries
 - summaries and statements must be descriptive and specific — avoid vague generalisations
 - only include themes_found where status is PRESENT, PARTIAL, LIMITED, or UNCERTAIN
 - only include evidence where confidence >= 0.65
@@ -306,7 +313,7 @@ def _validate_chunk_result(result: dict, chunk: dict) -> dict:
         if not _validate_quotation(quotation, chunk_text):
             continue
         events.append({
-            "description": description[:300],
+            "description": quotation[:300],
             "date": str(ev.get("date", "") or "")[:100],
             "actors": [str(a) for a in (ev.get("actors") or []) if a][:8],
             "location": str(ev.get("location", "") or "")[:200],
@@ -433,6 +440,15 @@ def _deduplicate_entities(all_entities: list[dict]) -> list[dict]:
     return list(seen.values())
 
 
+def _extract_and_validate_chunk(task: tuple[int, dict, str, int]) -> dict:
+    index, chunk, model_id, total = task
+    _LOG.info("Chunk %d/%d pages %s-%s", index, total,
+              chunk["page"], chunk.get("page_end", chunk["page"]))
+    validated = _validate_chunk_result(_extract_chunk(chunk, model_id), chunk)
+    _LOG.info("Chunk %d/%d complete", index, total)
+    return validated
+
+
 # ── Main pipeline entry point ─────────────────────────────────────────────────
 
 def run_extraction_pipeline(chunks: list[dict], model_id: str = DEFAULT_MODEL_ID) -> dict:
@@ -447,19 +463,24 @@ def run_extraction_pipeline(chunks: list[dict], model_id: str = DEFAULT_MODEL_ID
     all_events: list[dict] = []
     all_governance: list[dict] = []
 
-    _LOG.info("Starting extraction: %d chunks, model=%s", len(chunks), model_id)
+    worker_count = min(MAX_PARALLEL_CHUNKS, len(chunks))
+    _LOG.info("Starting extraction: %d chunks, model=%s, concurrency=%d",
+              len(chunks), model_id, worker_count)
 
-    for i, chunk in enumerate(chunks, start=1):
-        _LOG.info("Chunk %d/%d pages %s-%s", i, len(chunks),
-                  chunk["page"], chunk.get("page_end", chunk["page"]))
-        raw = _extract_chunk(chunk, model_id)
-        validated = _validate_chunk_result(raw, chunk)
-        all_themes.append(validated["themes"])
-        all_evidence.extend(validated["evidence"])
-        all_entities.extend(validated["entities"])
-        all_relationships.extend(validated["relationships"])
-        all_events.extend(validated["events"])
-        all_governance.extend(validated["governance"])
+    if chunks:
+        _bedrock(get_model(model_id)["region"])
+        tasks = (
+            (index, chunk, model_id, len(chunks))
+            for index, chunk in enumerate(chunks, start=1)
+        )
+        with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="extraction") as pool:
+            for validated in pool.map(_extract_and_validate_chunk, tasks):
+                all_themes.append(validated["themes"])
+                all_evidence.extend(validated["evidence"])
+                all_entities.extend(validated["entities"])
+                all_relationships.extend(validated["relationships"])
+                all_events.extend(validated["events"])
+                all_governance.extend(validated["governance"])
 
     _LOG.info("Chunks done. Running document understanding...")
     doc_understanding = _document_understanding(chunks, model_id)

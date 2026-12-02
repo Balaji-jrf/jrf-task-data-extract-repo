@@ -4,8 +4,8 @@ extraction_chunker.py — Page-group OCR chunker.
 Directly mirrors the proven strategy from ai_extractor.py (textract-backend):
   - Groups OCR elements by page
   - Batches pages in groups of PAGE_GROUP_SIZE (default 10)
-  - Splits each group into bounded chunks of MAX_CHARS (default 6000)
-  - Never crosses a page boundary
+  - Splits each group into bounded chunks of MAX_CHARS (default 10000)
+  - Keeps each chunk within a page group and records the group page range
   - Includes table rows as readable text
   - Sorts elements by bbox (top→bottom, left→right) within each page
 """
@@ -16,7 +16,7 @@ import os
 import re
 
 PAGE_GROUP_SIZE = int(os.environ.get("PAGE_GROUP_SIZE", "10"))
-MAX_CHARS = int(os.environ.get("MAX_CHUNK_CHARS", "6000"))
+MAX_CHARS = int(os.environ.get("MAX_CHUNK_CHARS", "10000"))
 
 
 def _valid_bbox(bbox):

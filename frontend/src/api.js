@@ -36,6 +36,10 @@ export async function fetchDocuments(tag) {
   return data.documents || [];
 }
 
+export async function fetchSourceDocument(document_id) {
+  return _get(`/document/${encodeURIComponent(document_id)}`);
+}
+
 // ── Extraction API ────────────────────────────────────────────────────────────
 export async function fetchExtractionModels() {
   const data = await _get('/api/extraction/models');
@@ -50,14 +54,16 @@ export async function fetchJobStatus(job_id) {
   return _get(`/api/extraction/jobs/${job_id}`);
 }
 
-export async function pollJobUntilDone(job_id, onStatus, intervalMs = 6000, maxAttempts = 100) {
+export async function pollJobUntilDone(job_id, onStatus, intervalMs = 6000, maxAttempts = 160) {
+  const startedAt = Date.now();
   for (let i = 0; i < maxAttempts; i++) {
     await new Promise(r => setTimeout(r, intervalMs));
     const job = await fetchJobStatus(job_id);
-    onStatus?.(job.status, Math.round(((i + 1) * intervalMs) / 1000));
+    onStatus?.(job.status, Math.round((Date.now() - startedAt) / 1000));
     if (job.status === 'completed' || job.status === 'failed') return job;
   }
-  throw new Error('Extraction timed out after 10 minutes');
+  const minutes = Math.ceil((intervalMs * maxAttempts) / 60000);
+  throw new Error(`Extraction timed out after ${minutes} minutes`);
 }
 
 export async function fetchExtractionResults(document_id) {
@@ -77,4 +83,8 @@ export async function fetchModelComparison(document_id) {
 // ── Chat against extracted evidence ──────────────────────────────────────────
 export async function chatWithDocument(document_id, question, model_id, job_id) {
   return _post('/api/extraction/chat', { document_id, question, model_id, job_id });
+}
+
+export async function chatWithDocuments(documents, question, model_id) {
+  return _post('/api/extraction/chat', { documents, question, model_id });
 }

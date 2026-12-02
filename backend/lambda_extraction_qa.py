@@ -16,6 +16,7 @@ import os
 
 import boto3
 from boto3.dynamodb.conditions import Key
+from botocore.exceptions import ClientError
 
 from extraction_models import DEFAULT_MODEL_ID, get_model
 from extraction_pipeline import _converse
@@ -147,7 +148,17 @@ def lambda_handler(event, context):
         context_text = _build_evidence_context(result, question)
         user_text = f"QUESTION: {question}\n\n{context_text}"
 
-        raw = _converse(model_id, QA_SYSTEM, user_text, max_tokens=2000)
+        try:
+            raw = _converse(model_id, QA_SYSTEM, user_text, max_tokens=2000)
+        except ClientError as exc:
+            code = exc.response.get("Error", {}).get("Code", "BedrockError")
+            message = exc.response.get("Error", {}).get("Message", "")
+            LOGGER.exception("Bedrock Q&A invocation failed")
+            if "INVALID_PAYMENT_INSTRUMENT" in message:
+                return _resp(503, {
+                    "detail": "AWS Marketplace payment validation is blocking this Bedrock model. Update the account payment instrument."
+                })
+            return _resp(502, {"detail": f"Bedrock model invocation failed ({code})."})
 
         # Parse JSON answer
         import json as _json

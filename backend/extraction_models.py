@@ -22,15 +22,16 @@ MODEL_REGISTRY: dict[str, dict] = {
         "region": "ap-southeast-2",
         "max_tokens": 4096,
     },
-    "anthropic.claude-haiku-4-5-20251001-v1:0": {
-        "label": "Claude Haiku 4.5",
-        "region": "ap-southeast-2",
+    "us.anthropic.claude-haiku-4-5-20251001-v1:0": {
+        "label": "Claude Haiku 4.5 (US)",
+        "region": "us-east-1",
         "max_tokens": 4096,
     },
-    "anthropic.claude-sonnet-4-6": {
-        "label": "Claude Sonnet 4.6",
-        "region": "ap-southeast-2",
+    "us.anthropic.claude-sonnet-4-6": {
+        "label": "Claude Sonnet 4.6 (US)",
+        "region": "us-east-1",
         "max_tokens": 4096,
+        "availability_note": "AWS currently rejects invocation: INVALID_PAYMENT_INSTRUMENT.",
     },
     "mistral.ministral-3-8b-instruct": {
         "label": "Mistral Ministral 3 8B",

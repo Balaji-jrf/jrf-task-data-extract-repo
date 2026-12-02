@@ -134,6 +134,8 @@ ENV_PROCESSOR="Variables={
   RESULTS_TABLE=$RESULTS_TABLE,
   S3_BUCKET=$S3_BUCKET,
   OCR_API_BASE_URL=$OCR_API_URL,
+  MAX_CHUNK_CHARS=10000,
+  EXTRACTION_MAX_CONCURRENCY=4,
   ALLOWED_ORIGIN=$ALLOWED_ORIGIN
 }"
 
@@ -153,8 +155,14 @@ ENV_QA="Variables={
 for FN in "$PROCESSOR_FN" "$RETRIEVAL_FN" "$QA_FN"; do
   if aws lambda get-function --function-name "$FN" --region "$REGION" &>/dev/null; then
     echo "Updating $FN..."
+    CONFIG_ARGS=()
     case "$FN" in
-      *processor*) ZIP="processor.zip"; HANDLER="lambda_extraction_processor.lambda_handler"; ENV="$ENV_PROCESSOR" ;;
+      *processor*)
+        ZIP="processor.zip"
+        HANDLER="lambda_extraction_processor.lambda_handler"
+        ENV="$ENV_PROCESSOR"
+        CONFIG_ARGS=(--memory-size 3008 --timeout 900)
+        ;;
       *retrieval*) ZIP="retrieval.zip"; HANDLER="lambda_extraction_retrieval.lambda_handler"; ENV="$ENV_RETRIEVAL" ;;
       *qa*)        ZIP="qa.zip";        HANDLER="lambda_extraction_qa.lambda_handler";        ENV="$ENV_QA" ;;
     esac
@@ -165,11 +173,12 @@ for FN in "$PROCESSOR_FN" "$RETRIEVAL_FN" "$QA_FN"; do
     aws lambda update-function-configuration \
       --function-name "$FN" \
       --environment "$ENV" \
+      "${CONFIG_ARGS[@]}" \
       --region "$REGION" --output text --query 'FunctionArn'
   else
     echo "Creating $FN..."
     case "$FN" in
-      *processor*) ZIP="processor.zip"; HANDLER="lambda_extraction_processor.lambda_handler"; ENV="$ENV_PROCESSOR"; MEM=512; TIMEOUT=300 ;;
+      *processor*) ZIP="processor.zip"; HANDLER="lambda_extraction_processor.lambda_handler"; ENV="$ENV_PROCESSOR"; MEM=3008; TIMEOUT=900 ;;
       *retrieval*) ZIP="retrieval.zip"; HANDLER="lambda_extraction_retrieval.lambda_handler"; ENV="$ENV_RETRIEVAL"; MEM=256; TIMEOUT=30 ;;
       *qa*)        ZIP="qa.zip";        HANDLER="lambda_extraction_qa.lambda_handler";        ENV="$ENV_QA";        MEM=256; TIMEOUT=60 ;;
     esac

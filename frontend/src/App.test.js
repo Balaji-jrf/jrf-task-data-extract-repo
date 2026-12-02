@@ -1,8 +1,28 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import App from './App';
 
-test('renders learn react link', () => {
+jest.mock('./components/ExtractTab', () => ({
+  __esModule: true,
+  default: () => null,
+}));
+jest.mock('./components/ResultsTab', () => ({
+  __esModule: true,
+  default: () => null,
+}));
+jest.mock('./components/CompareTab', () => ({
+  __esModule: true,
+  default: () => null,
+}));
+jest.mock('./components/QATab', () => ({
+  __esModule: true,
+  default: () => <div>Research Q&amp;A content</div>,
+}));
+
+test('opens the cross-document research Q&A tab', () => {
   render(<App />);
-  const linkElement = screen.getByText(/learn react/i);
-  expect(linkElement).toBeInTheDocument();
+
+  expect(screen.getByRole('heading', { name: 'Data Extraction' })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Research Q&A' }));
+
+  expect(screen.getByText('Research Q&A content')).toBeInTheDocument();
 });
