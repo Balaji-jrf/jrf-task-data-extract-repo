@@ -156,6 +156,19 @@ def lambda_handler(event, context):
     if m and method == "GET":
         document_id = path_params.get("document_id") or m.group(1)
         job_id = path_params.get("job_id") or m.group(2)
+        summary = results_table.get_item(
+            Key={"document_id": document_id, "job_id": job_id}
+        ).get("Item")
+        if summary and summary.get("s3_key"):
+            try:
+                full = _get_full_result(summary["s3_key"])
+                return _resp(200, {"result": full})
+            except Exception:
+                LOGGER.exception("Could not load result from S3 for job %s", job_id)
+                return _resp(500, {"detail": "Could not load extraction result"})
+
+        # Older or incomplete result indexes may not contain the S3 key.
+        # Fall back to the job record when it is still available.
         job = _get_job(job_id)
         if not job or job.get("document_id") != document_id:
             return _resp(404, {"detail": "Result not found"})

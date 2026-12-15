@@ -128,3 +128,78 @@ test('shows extraction runs as expandable children of their document', async () 
   expect(documentRow).toHaveAttribute('aria-expanded', 'false');
   expect(screen.queryByRole('button', { name: /View run: Claude haiku 4.5/ })).not.toBeInTheDocument();
 });
+
+test.each([
+  ['Themes', /View source page 2, theme T01/, 2],
+  ['Evidence', /View source page 3, E0001/, 3],
+  ['Entities', /View source page 5, entity District officer/, 5],
+  ['Relationships', /View source page 4, R0001/, 4],
+  ['Timeline', /View source page 6, EV0001/, 6],
+  ['Governance', /View source page 7, M0001/, 7],
+])('%s page references open the matching source page', async (tab, sourceButtonName, page) => {
+  fetchDocuments.mockResolvedValue([]);
+  fetchExtractionModels.mockResolvedValue([]);
+  fetchExtractionResults.mockResolvedValue([]);
+  fetchSourceDocument.mockResolvedValue({ s3_presigned_url: 'https://source.example/report.pdf?token=test' });
+  fetchFullResult.mockResolvedValue({
+    document_id: 'doc-1',
+    doc_name: 'Historical report',
+    ocr_filename: 'report.pdf',
+    themes: [{
+      theme_id: 'T01',
+      theme_name: 'Governance',
+      status: 'PRESENT',
+      summary: 'The document describes governance decisions.',
+      page_refs: [2],
+    }],
+    evidence: [{
+      evidence_id: 'E0001',
+      theme_id: 'T01',
+      statement: 'The officer approved the repair.',
+      quotation: 'The officer approved the repair.',
+      confidence: 0.9,
+      page: 3,
+    }],
+    entities: [{
+      entity_id: 'EN0001',
+      entity_type: 'officer',
+      name: 'District officer',
+      description: 'Authorized repairs.',
+      pages: [4, 5],
+    }],
+    relationships: [{
+      rel_id: 'R0001',
+      subject: 'District officer',
+      action: 'authorized',
+      object: 'repairs',
+      quotation: 'The officer approved the repair.',
+      page: 4,
+    }],
+    events: [{
+      event_id: 'EV0001',
+      date: '1892',
+      description: 'The officer approved the repair.',
+      quotation: 'The officer approved the repair.',
+      actors: ['District officer'],
+      page: 6,
+    }],
+    governance_matrix: [{
+      matrix_id: 'M0001',
+      resource: 'Tank',
+      actor: 'District officer',
+      arrangement: 'The officer arranged for repairs.',
+      page: 7,
+    }],
+  });
+
+  render(<ResultsTab initialResult={{ documentId: 'doc-1', jobId: 'job-1' }} />);
+  await waitFor(() => expect(fetchFullResult).toHaveBeenCalledWith('doc-1', 'job-1'));
+  fireEvent.click(await screen.findByRole('button', { name: tab }));
+  fireEvent.click(screen.getByRole('button', { name: sourceButtonName }));
+
+  expect(await screen.findByTitle(`report.pdf page ${page}`)).toHaveAttribute(
+    'src',
+    `https://source.example/report.pdf?token=test#page=${page}`,
+  );
+  expect(fetchSourceDocument).toHaveBeenCalledWith('doc-1');
+});

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { fetchDocuments, fetchExtractionResults, fetchFullResult, chatWithDocument, fetchExtractionModels } from '../api';
+import { fetchDocuments, fetchExtractionResults, fetchFullResult, chatWithDocument, fetchExtractionModels, fetchSourceDocument } from '../api';
 import ResizeHandle from './ResizeHandle';
 import RelationshipMap from './RelationshipMap';
 
@@ -284,8 +284,24 @@ function Overview({ result }) {
   );
 }
 
+function PageReference({ page, label, text, onOpenSource }) {
+  const pageNumber = Number(page);
+  if (!Number.isFinite(pageNumber) || pageNumber < 1) return null;
+
+  return (
+    <button
+      type="button"
+      className="relationship-source-link"
+      aria-label={`View source page ${pageNumber}${label ? `, ${label}` : ''}`}
+      onClick={() => onOpenSource?.({ page: pageNumber, label, text })}
+    >
+      View source p. {pageNumber}
+    </button>
+  );
+}
+
 // ── Themes ────────────────────────────────────────────────────────────────────
-function Themes({ themes }) {
+function Themes({ themes, onOpenSource }) {
   if (!themes?.length) return <div className="empty-state"><div className="empty-icon">📋</div><p>No themes extracted</p></div>;
   const order = ['PRESENT','PARTIAL','LIMITED','UNCERTAIN','NOT_FOUND'];
   const sorted = [...themes].sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status));
@@ -309,7 +325,15 @@ function Themes({ themes }) {
             {t.page_refs?.length > 0 && (
               <div style={{ display:'flex', gap:5, flexWrap:'wrap' }}>
                 <span style={{ color:'#87928b', font:'9px DM Mono, monospace' }}>Pages:</span>
-                {t.page_refs.map(p => <span key={p} style={{ padding:'1px 6px', background:'#f0f5ef', borderRadius:3, font:'9px DM Mono, monospace', color:'#315641' }}>p.{p}</span>)}
+                {t.page_refs.map(page => (
+                  <PageReference
+                    key={page}
+                    page={page}
+                    label={`theme ${t.theme_id}`}
+                    text={t.summary}
+                    onOpenSource={onOpenSource}
+                  />
+                ))}
               </div>
             )}
           </div>
@@ -330,7 +354,7 @@ function Themes({ themes }) {
 }
 
 // ── Evidence ──────────────────────────────────────────────────────────────────
-function Evidence({ evidence }) {
+function Evidence({ evidence, onOpenSource }) {
   const [filter, setFilter] = useState('');
   const [search, setSearch] = useState('');
   if (!evidence?.length) return <div className="empty-state"><div className="empty-icon">📄</div><p>No evidence extracted</p></div>;
@@ -355,7 +379,12 @@ function Evidence({ evidence }) {
             <div style={{ display:'flex', gap:7, flexWrap:'wrap', marginBottom:10 }}>
               <span style={{ padding:'2px 7px', background:'#f5e6dc', borderRadius:3, font:'9px DM Mono, monospace', color:'#b75335' }}>{e.evidence_id}</span>
               <span style={{ padding:'2px 7px', background:'#e6f4e9', borderRadius:3, font:'9px DM Mono, monospace', color:'#2d6040' }}>{e.theme_id}</span>
-              <span style={{ padding:'2px 7px', background:'#f0f5ef', borderRadius:3, font:'9px DM Mono, monospace', color:'#315641' }}>p.{e.page}</span>
+              <PageReference
+                page={e.page}
+                label={e.evidence_id}
+                text={e.statement || e.quotation}
+                onOpenSource={onOpenSource}
+              />
               <span style={{ padding:'2px 7px', background:'#eef0ed', borderRadius:3, font:'9px DM Mono, monospace', color:'#748078' }}>{Math.round((e.confidence||0)*100)}% conf</span>
             </div>
             <p style={{ margin:'0 0 10px', font:'500 14px/1.55 Fraunces, serif', color:'#183a30' }}>{e.statement}</p>
@@ -370,7 +399,7 @@ function Evidence({ evidence }) {
 }
 
 // ── Entities ──────────────────────────────────────────────────────────────────
-function Entities({ entities }) {
+function Entities({ entities, onOpenSource }) {
   const [filter, setFilter] = useState('');
   const [search, setSearch] = useState('');
   if (!entities?.length) return <div className="empty-state"><div className="empty-icon">🏛️</div><p>No entities extracted</p></div>;
@@ -397,7 +426,20 @@ function Entities({ entities }) {
               <div style={{ color:col, font:'8px DM Mono, monospace', textTransform:'uppercase', marginBottom:4 }}>{e.entity_type}</div>
               <div style={{ font:'500 13px Fraunces, serif', color:'#183a30', overflowWrap:'anywhere' }}>{e.name}</div>
               {e.description && <div style={{ color:'#66766e', font:'11px/1.5 DM Mono, monospace', marginTop:5 }}>{e.description}</div>}
-              {e.pages?.length > 0 && <div style={{ color:'#87928b', font:'9px DM Mono, monospace', marginTop:5 }}>pp. {e.pages.join(', ')}</div>}
+              {e.pages?.length > 0 && (
+                <div style={{ display:'flex', alignItems:'center', gap:5, flexWrap:'wrap', color:'#87928b', font:'9px DM Mono, monospace', marginTop:5 }}>
+                  <span>Pages:</span>
+                  {e.pages.map(page => (
+                    <PageReference
+                      key={page}
+                      page={page}
+                      label={`entity ${e.name}`}
+                      text={e.description}
+                      onOpenSource={onOpenSource}
+                    />
+                  ))}
+                </div>
+              )}
             </div>
           );
         })}
@@ -407,7 +449,7 @@ function Entities({ entities }) {
 }
 
 // ── Relationships — grouped by subject ───────────────────────────────────────
-function Relationships({ result }) {
+function Relationships({ result, onOpenSource }) {
   const [search, setSearch] = useState('');
   const relationships = result.relationships || [];
   const events = result.events || [];
@@ -453,7 +495,14 @@ function Relationships({ result }) {
                     <span style={{ padding:'2px 8px', background:'#fff3e0', borderRadius:3, font:'9px DM Mono, monospace', color:'#8a5a00' }}>{r.action}</span>
                     <span style={{ color:'#87928b', font:'9px DM Mono, monospace' }}>→</span>
                     <span style={{ font:'500 12px Fraunces, serif', color:'#315641' }}>{r.object}</span>
-                    <span style={{ marginLeft:'auto', padding:'1px 6px', background:'#f0f5ef', borderRadius:3, font:'8px DM Mono, monospace', color:'#708078' }}>p.{r.page}</span>
+                    <span style={{ marginLeft:'auto' }}>
+                      <PageReference
+                        page={r.page}
+                        label={r.rel_id}
+                        text={r.quotation}
+                        onOpenSource={onOpenSource}
+                      />
+                    </span>
                   </div>
                   {r.quotation && (
                     <blockquote style={{ margin:0, padding:'5px 10px', background:'#f8faf6', borderLeft:'2px solid #cdd4cd', color:'#4e6959', font:'11px/1.5 DM Mono, monospace', fontStyle:'italic', borderRadius:'0 5px 5px 0' }}>
@@ -474,7 +523,7 @@ function Relationships({ result }) {
 }
 
 // ── Timeline — grouped by date with bullet points ────────────────────────────
-function Events({ events }) {
+function Events({ events, onOpenSource }) {
   if (!events?.length) return <div className="empty-state"><div className="empty-icon">📅</div><p>No events extracted</p></div>;
   const byDate = {};
   [...events].sort((a, b) => (a.date || 'zzz').localeCompare(b.date || 'zzz')).forEach(e => {
@@ -496,6 +545,12 @@ function Events({ events }) {
                   <span style={{ fontWeight:500 }}>{e.description}</span>
                   {e.location && <span style={{ color:'#708078', font:'11px DM Mono, monospace' }}> · 📍 {e.location}</span>}
                   {e.actors?.length > 0 && <span style={{ color:'#708078', font:'11px DM Mono, monospace' }}> · 👤 {e.actors.join(', ')}</span>}
+                  <PageReference
+                    page={e.page}
+                    label={e.event_id}
+                    text={e.quotation || e.description}
+                    onOpenSource={onOpenSource}
+                  />
                 </li>
               ))}
             </ul>
@@ -507,7 +562,7 @@ function Events({ events }) {
 }
 
 // ── Governance matrix ─────────────────────────────────────────────────────────
-function Governance({ matrix }) {
+function Governance({ matrix, onOpenSource }) {
   if (!matrix?.length) return <div className="empty-state"><div className="empty-icon">⚖️</div><p>No governance data extracted</p></div>;
   return (
     <div style={{ display:'grid', gap:10 }}>
@@ -515,7 +570,12 @@ function Governance({ matrix }) {
         <div key={row.matrix_id} style={{ padding:'14px 16px', border:'1px solid #e5e9e2', borderRadius:10, background:'#fff' }}>
           <div style={{ display:'flex', alignItems:'center', gap:10, marginBottom:10 }}>
             <span style={{ padding:'3px 9px', background:'#183a30', color:'#f9f6ee', borderRadius:4, font:'9px DM Mono, monospace', textTransform:'uppercase' }}>{row.resource}</span>
-            {row.page && <span style={{ padding:'2px 7px', background:'#f0f5ef', borderRadius:3, font:'8px DM Mono, monospace', color:'#708078' }}>p.{row.page}</span>}
+            <PageReference
+              page={row.page}
+              label={row.matrix_id}
+              text={row.arrangement}
+              onOpenSource={onOpenSource}
+            />
           </div>
           <div style={{ display:'grid', gridTemplateColumns:'repeat(auto-fill, minmax(180px,1fr))', gap:8 }}>
             {[['Actor / Institution', row.actor], ['Arrangement', row.arrangement]].filter(([, v]) => v).map(([label, val]) => (
@@ -542,6 +602,78 @@ const TABS = [
   { id:'governance', label:'Governance' },
 ];
 
+function SourcePageViewer({ documentId, documentName, selection, onClose }) {
+  const [source, setSource] = useState({ url: '', loading: true, error: '' });
+
+  useEffect(() => {
+    let active = true;
+    setSource({ url: '', loading: true, error: '' });
+    fetchSourceDocument(documentId)
+      .then(data => {
+        if (!data.s3_presigned_url) {
+          throw new Error('The OCR service did not return a source document URL.');
+        }
+        if (active) setSource({ url: data.s3_presigned_url, loading: false, error: '' });
+      })
+      .catch(error => {
+        if (active) setSource({ url: '', loading: false, error: error.message });
+      });
+    return () => { active = false; };
+  }, [documentId]);
+
+  useEffect(() => {
+    function handleKeyDown(event) {
+      if (event.key === 'Escape') onClose();
+    }
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onClose]);
+
+  const pageUrl = source.url ? `${source.url}#page=${selection.page}` : '';
+  const isImage = /\.(png|jpe?g|gif|webp)(?:$|[?#])/i.test(documentName || '');
+
+  return (
+    <div className="source-page-overlay">
+      <section
+        className="source-page-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="source-page-title"
+      >
+        <header className="source-page-dialog-header">
+          <div>
+            <h2 id="source-page-title">Source page {selection.page}</h2>
+            <p>{documentName || 'Original document'}{selection.label ? ` · ${selection.label}` : ''}</p>
+          </div>
+          <button type="button" className="btn-ghost" onClick={onClose} aria-label="Close source preview">
+            Close
+          </button>
+        </header>
+        {selection.text && <p className="source-page-context">{selection.text}</p>}
+        {source.loading && <div className="relationship-source-status" role="status">Loading source document…</div>}
+        {source.error && <div className="relationship-source-error" role="alert">{source.error}</div>}
+        {source.url && (
+          <>
+            <a className="source-page-open-original" href={pageUrl} target="_blank" rel="noopener noreferrer">
+              Open original in a new tab ↗
+            </a>
+            {isImage ? (
+              <img className="source-page-document" src={source.url} alt={`${documentName || 'Source document'} page ${selection.page}`} />
+            ) : (
+              <iframe
+                className="source-page-document"
+                title={`${documentName || 'Source document'} page ${selection.page}`}
+                src={pageUrl}
+                loading="lazy"
+              />
+            )}
+          </>
+        )}
+      </section>
+    </div>
+  );
+}
+
 export default function ResultsTab({ initialResult, onResultChange }) {
   const [activeResult, setActiveResult] = useState(initialResult);
   const [result, setResult] = useState(null);
@@ -552,14 +684,23 @@ export default function ResultsTab({ initialResult, onResultChange }) {
   const [showChat, setShowChat] = useState(false);
   const [documentSidebarWidth, setDocumentSidebarWidth] = useState(260);
   const [chatPanelWidth, setChatPanelWidth] = useState(360);
+  const [sourceSelection, setSourceSelection] = useState(null);
 
   useEffect(() => { fetchExtractionModels().then(setModels).catch(() => {}); }, []);
 
   function handleSelect(v) {
     setActiveResult(v);
+    setSourceSelection(null);
     onResultChange?.(v);
     setActiveTab('overview');
     setShowChat(false);
+  }
+
+  const closeSourceViewer = useCallback(() => setSourceSelection(null), []);
+
+  function handleOpenSource(selection) {
+    if (!activeResult?.documentId || !selection?.page) return;
+    setSourceSelection(selection);
   }
 
   useEffect(() => {
@@ -572,12 +713,12 @@ export default function ResultsTab({ initialResult, onResultChange }) {
 
   const tabContent = result ? {
     overview:   <Overview result={result} />,
-    themes:     <Themes themes={result.themes} />,
-    evidence:   <Evidence evidence={result.evidence} />,
-    entities:   <Entities entities={result.entities} />,
-    relations:  <Relationships result={result} />,
-    events:     <Events events={result.events} />,
-    governance: <Governance matrix={result.governance_matrix} />,
+    themes:     <Themes themes={result.themes} onOpenSource={handleOpenSource} />,
+    evidence:   <Evidence evidence={result.evidence} onOpenSource={handleOpenSource} />,
+    entities:   <Entities entities={result.entities} onOpenSource={handleOpenSource} />,
+    relations:  <Relationships result={result} onOpenSource={handleOpenSource} />,
+    events:     <Events events={result.events} onOpenSource={handleOpenSource} />,
+    governance: <Governance matrix={result.governance_matrix} onOpenSource={handleOpenSource} />,
   } : {};
 
   return (
@@ -675,6 +816,14 @@ export default function ResultsTab({ initialResult, onResultChange }) {
           </>
         )}
       </div>
+      {sourceSelection && result && (
+        <SourcePageViewer
+          documentId={activeResult.documentId}
+          documentName={result.ocr_filename || result.doc_name}
+          selection={sourceSelection}
+          onClose={closeSourceViewer}
+        />
+      )}
     </div>
   );
 }

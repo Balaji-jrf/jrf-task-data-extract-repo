@@ -16,6 +16,7 @@ from extraction_pipeline import (
     run_extraction_pipeline,
 )
 from lambda_extraction_processor import _chat_against_results, lambda_handler
+from lambda_extraction_retrieval import lambda_handler as retrieval_handler
 
 
 class BedrockProfileTests(unittest.TestCase):
@@ -177,6 +178,51 @@ class LargeDocumentPipelineTests(unittest.TestCase):
         self.assertGreater(max_active, 1)
         self.assertLessEqual(max_active, MAX_PARALLEL_CHUNKS)
         self.assertEqual([item["page"] for item in result["evidence"]], [1, 2, 3, 4])
+
+
+class HistoricalResultRetrievalTests(unittest.TestCase):
+    @patch("lambda_extraction_retrieval._get_full_result")
+    @patch("lambda_extraction_retrieval._get_job")
+    @patch("lambda_extraction_retrieval.results_table")
+    def test_completed_result_loads_from_index_after_job_record_expires(
+        self, results_table, get_job, get_full_result,
+    ):
+        results_table.get_item.return_value = {
+            "Item": {
+                "document_id": "doc-1",
+                "job_id": "job-1",
+                "s3_key": "jrf-task/extractions/doc-1/job-1.json",
+            },
+        }
+        get_full_result.return_value = {
+            "document_id": "doc-1",
+            "job_id": "job-1",
+            "evidence": [],
+        }
+
+        response = retrieval_handler({
+            "requestContext": {"http": {"method": "GET"}},
+            "rawPath": "/api/extraction/results/doc-1/job-1",
+        }, None)
+
+        self.assertEqual(response["statusCode"], 200)
+        body = json.loads(response["body"])
+        self.assertEqual(body["result"]["job_id"], "job-1")
+        get_job.assert_not_called()
+        get_full_result.assert_called_once_with("jrf-task/extractions/doc-1/job-1.json")
+
+    @patch("lambda_extraction_retrieval._get_job", return_value=None)
+    @patch("lambda_extraction_retrieval.results_table")
+    def test_unknown_result_still_returns_not_found(self, results_table, _get_job):
+        results_table.get_item.return_value = {}
+
+        response = retrieval_handler({
+            "requestContext": {"http": {"method": "GET"}},
+            "rawPath": "/api/extraction/results/doc-1/missing-job",
+        }, None)
+
+        self.assertEqual(response["statusCode"], 404)
+        self.assertEqual(json.loads(response["body"])["detail"], "Result not found")
 
 
 if __name__ == "__main__":
