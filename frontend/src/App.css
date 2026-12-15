@@ -109,14 +109,15 @@ body {
 .evidence-statement { color: #183a30; font: 500 14px/1.5 'Fraunces', serif; margin: 0 0 8px; }
 .evidence-quotation { margin: 0; padding: 8px 12px; background: #f5f3ee; border-left: 2px solid #cdd4cd; color: #4e6959; font: 12px/1.6 'DM Mono', monospace; font-style: italic; }
 .evidence-page { color: #87928b; font: 9px 'DM Mono', monospace; margin-top: 6px; }
-.source-page-overlay { position: fixed; inset: 0; z-index: 10000; display: grid; place-items: center; padding: 20px; background: rgba(15, 30, 23, .62); }
-.source-page-dialog { display: flex; width: min(1120px, 100%); height: min(900px, 94vh); min-height: 360px; flex-direction: column; gap: 12px; overflow: hidden; padding: 16px; border: 1px solid #d9e1d8; border-radius: 12px; background: #fffefa; box-shadow: 0 18px 70px rgba(0, 0, 0, .28); }
-.source-page-dialog-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
-.source-page-dialog-header h2 { margin: 0; color: #183a30; font: 500 20px 'Fraunces', serif; }
-.source-page-dialog-header p { margin: 5px 0 0; color: #87928b; font: 10px 'DM Mono', monospace; }
-.source-page-context { max-height: 100px; overflow: auto; margin: 0; padding: 9px 11px; border-left: 3px solid #d46a46; background: #f8faf6; color: #4e6959; font: 10px/1.5 'DM Mono', monospace; }
-.source-page-open-original { align-self: flex-end; color: #315641; font: 9px 'DM Mono', monospace; }
-.source-page-document { width: 100%; min-height: 0; flex: 1; border: 1px solid #d9e1d8; border-radius: 6px; background: #ecefea; object-fit: contain; }
+.source-page-panel { display: flex; min-width: 0; min-height: 0; flex-direction: column; gap: 8px; overflow: hidden; padding: 10px; border-left: 1px solid #d9e1d8; background: #fcfcf8; }
+.source-page-panel-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; flex-shrink: 0; padding-bottom: 8px; border-bottom: 1px solid #e5e9e2; }
+.source-page-panel-header h2 { margin: 0; color: #183a30; font: 500 15px 'Fraunces', serif; }
+.source-page-panel-header p { display: -webkit-box; max-width: 250px; margin: 4px 0 0; overflow: hidden; color: #87928b; font: 8px/1.4 'DM Mono', monospace; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.source-page-context { max-height: 72px; overflow: auto; margin: 0; padding: 7px 9px; border-left: 3px solid #d46a46; background: #f8faf6; color: #4e6959; font: 9px/1.45 'DM Mono', monospace; }
+.source-page-open-original { align-self: flex-end; color: #315641; font: 8px 'DM Mono', monospace; }
+.source-preview-message { padding: 7px 9px; border: 1px solid #e7dcc1; border-radius: 5px; background: #fff9e9; color: #806b38; font: 8px/1.45 'DM Mono', monospace; }
+.source-preview-message.is-error { border-color: #e7c7bf; background: #f8e7e1; color: #963e32; }
+.source-page-document { display: block; width: 100%; min-height: 0; flex: 1; border: 1px solid #d9e1d8; border-radius: 6px; background: #ecefea; object-fit: contain; }
 
 /* ── Entity list ── */
 .entity-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
@@ -163,6 +164,7 @@ body {
 .results-main { display: flex; min-width: 0; flex-direction: column; overflow: hidden; }
 .results-content { display: grid; grid-template-columns: minmax(0, 1fr); flex: 1; min-height: 0; overflow: hidden; }
 .results-content.has-chat { grid-template-columns: minmax(0, 1fr) 7px var(--chat-width, 360px); }
+.results-content.has-source { grid-template-columns: minmax(0, 1fr) 360px; }
 .results-tab-content { min-width: 0; overflow: auto; padding: 0 18px 20px; }
 .results-chat-panel { display: flex; min-width: 0; flex-direction: column; overflow: hidden; border-left: 1px solid #d9e1d8; }
 .doc-browser-item { border-bottom: 1px solid #e5e9e2; }
@@ -300,8 +302,7 @@ body {
   .relationship-details { max-height: 560px; border-top: 1px solid #d9e1d8; }
 }
 @media (max-width: 480px) { .app-shell { padding: 14px 14px 20px; } }
-@media (max-width: 600px) {
-  .source-page-overlay { padding: 8px; }
-  .source-page-dialog { height: 96vh; min-height: 0; padding: 11px; }
-  .source-page-dialog-header h2 { font-size: 17px; }
+@media (max-width: 768px) {
+  .results-content.has-source { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(300px, 1fr) minmax(260px, 42vh); }
+  .source-page-panel { border-top: 1px solid #d9e1d8; border-left: 0; }
 }

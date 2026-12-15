@@ -602,8 +602,9 @@ const TABS = [
   { id:'governance', label:'Governance' },
 ];
 
-function SourcePageViewer({ documentId, documentName, selection, onClose }) {
+function SourcePagePanel({ documentId, documentName, selection, onClose }) {
   const [source, setSource] = useState({ url: '', loading: true, error: '' });
+  const [previewStatus, setPreviewStatus] = useState('loading');
 
   useEffect(() => {
     let active = true;
@@ -622,55 +623,59 @@ function SourcePageViewer({ documentId, documentName, selection, onClose }) {
   }, [documentId]);
 
   useEffect(() => {
-    function handleKeyDown(event) {
-      if (event.key === 'Escape') onClose();
-    }
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onClose]);
+    if (!source.url) return undefined;
+    setPreviewStatus('loading');
+    const timeout = setTimeout(() => {
+      setPreviewStatus(current => current === 'loading' ? 'slow' : current);
+    }, 20000);
+    return () => clearTimeout(timeout);
+  }, [source.url, selection.page]);
 
   const pageUrl = source.url ? `${source.url}#page=${selection.page}` : '';
   const isImage = /\.(png|jpe?g|gif|webp)(?:$|[?#])/i.test(documentName || '');
 
   return (
-    <div className="source-page-overlay">
-      <section
-        className="source-page-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="source-page-title"
-      >
-        <header className="source-page-dialog-header">
-          <div>
-            <h2 id="source-page-title">Source page {selection.page}</h2>
-            <p>{documentName || 'Original document'}{selection.label ? ` · ${selection.label}` : ''}</p>
-          </div>
-          <button type="button" className="btn-ghost" onClick={onClose} aria-label="Close source preview">
-            Close
-          </button>
-        </header>
-        {selection.text && <p className="source-page-context">{selection.text}</p>}
-        {source.loading && <div className="relationship-source-status" role="status">Loading source document…</div>}
-        {source.error && <div className="relationship-source-error" role="alert">{source.error}</div>}
-        {source.url && (
-          <>
-            <a className="source-page-open-original" href={pageUrl} target="_blank" rel="noopener noreferrer">
-              Open original in a new tab ↗
-            </a>
-            {isImage ? (
-              <img className="source-page-document" src={source.url} alt={`${documentName || 'Source document'} page ${selection.page}`} />
-            ) : (
-              <iframe
-                className="source-page-document"
-                title={`${documentName || 'Source document'} page ${selection.page}`}
-                src={pageUrl}
-                loading="lazy"
-              />
-            )}
-          </>
-        )}
-      </section>
-    </div>
+    <aside className="source-page-panel" aria-label="Source document preview">
+      <header className="source-page-panel-header">
+        <div>
+          <h2>Source page {selection.page}</h2>
+          <p>{documentName || 'Original document'}{selection.label ? ` · ${selection.label}` : ''}</p>
+        </div>
+        <button type="button" className="btn-ghost" onClick={onClose} aria-label="Close source preview">
+          Close
+        </button>
+      </header>
+      {selection.text && <p className="source-page-context">{selection.text}</p>}
+      {source.loading && <div className="relationship-source-status" role="status">Loading source document…</div>}
+      {source.error && <div className="relationship-source-error" role="alert">{source.error}</div>}
+      {source.url && (
+        <>
+          <a className="source-page-open-original" href={pageUrl} target="_blank" rel="noopener noreferrer">
+            Open original in a new tab ↗
+          </a>
+          {previewStatus === 'loading' && <div className="source-preview-message" role="status">Loading PDF preview…</div>}
+          {previewStatus === 'slow' && <div className="source-preview-message" role="status">Preview is taking longer than expected. You can open the original document above.</div>}
+          {previewStatus === 'error' && <div className="source-preview-message is-error" role="alert">Could not load the preview from S3. Try opening the original document above.</div>}
+          {isImage ? (
+            <img
+              className="source-page-document"
+              src={source.url}
+              alt={`${documentName || 'Source document'} page ${selection.page}`}
+              onLoad={() => setPreviewStatus('loaded')}
+              onError={() => setPreviewStatus('error')}
+            />
+          ) : (
+            <iframe
+              className="source-page-document"
+              title={`${documentName || 'Source document'} page ${selection.page}`}
+              src={pageUrl}
+              onLoad={() => setPreviewStatus('loaded')}
+              onError={() => setPreviewStatus('error')}
+            />
+          )}
+        </>
+      )}
+    </aside>
   );
 }
 
@@ -778,7 +783,10 @@ export default function ResultsTab({ initialResult, onResultChange }) {
             {error && <div className="error-bar" style={{ margin:20 }}>{error}</div>}
 
             {result && (
-              <div className={`results-content${showChat ? ' has-chat' : ''}`} style={{ '--chat-width': `${chatPanelWidth}px` }}>
+              <div
+                className={`results-content${showChat ? ' has-chat' : ''}${sourceSelection ? ' has-source' : ''}`}
+                style={{ '--chat-width': `${chatPanelWidth}px` }}
+              >
                 <div className="results-tab-content">
                   <div style={{ display:'flex', gap:3, borderBottom:'1px solid #d9d7cd', margin:'12px 0 16px', flexWrap:'wrap' }}>
                     {TABS.map(t => (
@@ -788,7 +796,16 @@ export default function ResultsTab({ initialResult, onResultChange }) {
                   {tabContent[activeTab]}
                 </div>
 
-                {showChat && (
+                {sourceSelection && (
+                  <SourcePagePanel
+                    documentId={activeResult.documentId}
+                    documentName={result.ocr_filename || result.doc_name}
+                    selection={sourceSelection}
+                    onClose={closeSourceViewer}
+                  />
+                )}
+
+                {showChat && !sourceSelection && (
                   <ResizeHandle
                     value={chatPanelWidth}
                     min={280}
@@ -800,7 +817,7 @@ export default function ResultsTab({ initialResult, onResultChange }) {
                   />
                 )}
 
-                {showChat && (
+                {showChat && !sourceSelection && (
                   <div className="results-chat-panel">
                     <div style={{ padding:'10px 14px', borderBottom:'1px solid #e5e9e2', background:'#f8faf6', flexShrink:0 }}>
                       <div style={{ font:'500 13px Fraunces, serif', color:'#183a30' }}>Chat with Document</div>
@@ -816,14 +833,6 @@ export default function ResultsTab({ initialResult, onResultChange }) {
           </>
         )}
       </div>
-      {sourceSelection && result && (
-        <SourcePageViewer
-          documentId={activeResult.documentId}
-          documentName={result.ocr_filename || result.doc_name}
-          selection={sourceSelection}
-          onClose={closeSourceViewer}
-        />
-      )}
     </div>
   );
 }

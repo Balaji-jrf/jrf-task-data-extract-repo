@@ -73,6 +73,7 @@ test('shows interactive relationship and event details with source-page preview'
     'src',
     'https://source.example/report.pdf?token=test#page=4',
   );
+  expect(container.querySelector('.relationship-source-preview')).toBeInTheDocument();
 
   fireEvent.click(screen.getByRole('button', { name: /Event: 1892: Tank repairs were authorized/ }));
   expect(screen.getByRole('complementary', { name: 'Selected entity or event details' })).toHaveTextContent('Involved: District officer');
@@ -192,14 +193,22 @@ test.each([
     }],
   });
 
-  render(<ResultsTab initialResult={{ documentId: 'doc-1', jobId: 'job-1' }} />);
+  const { container } = render(<ResultsTab initialResult={{ documentId: 'doc-1', jobId: 'job-1' }} />);
   await waitFor(() => expect(fetchFullResult).toHaveBeenCalledWith('doc-1', 'job-1'));
   fireEvent.click(await screen.findByRole('button', { name: tab }));
   fireEvent.click(screen.getByRole('button', { name: sourceButtonName }));
 
-  expect(await screen.findByTitle(`report.pdf page ${page}`)).toHaveAttribute(
+  const sourceFrame = await screen.findByTitle(`report.pdf page ${page}`);
+  expect(sourceFrame).toHaveAttribute(
     'src',
     `https://source.example/report.pdf?token=test#page=${page}`,
   );
+  expect(container.querySelector('.results-content.has-source')).toBeInTheDocument();
+  expect(screen.getByRole('complementary', { name: 'Source document preview' })).toBeInTheDocument();
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  expect(screen.queryByRole('separator', { name: 'Resize source document panel' })).not.toBeInTheDocument();
+  expect(screen.getByRole('status')).toHaveTextContent('Loading PDF preview');
+  fireEvent.load(sourceFrame);
+  expect(screen.queryByRole('status')).not.toBeInTheDocument();
   expect(fetchSourceDocument).toHaveBeenCalledWith('doc-1');
 });
