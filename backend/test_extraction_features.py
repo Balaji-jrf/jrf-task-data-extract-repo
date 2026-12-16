@@ -373,5 +373,36 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(get_model("us.anthropic.claude-sonnet-4-6")["region"], "us-east-1")
 
 
+class ModelQuirkTests(unittest.TestCase):
+    @patch("extraction_pipeline._bedrock")
+    def test_nova_2_lite_is_called_through_its_inference_profile(self, bedrock):
+        bedrock.return_value.converse.return_value = {
+            "output": {"message": {"content": [{"text": "{}"}]}}, "usage": {}, "stopReason": "end_turn"}
+        converse("amazon.nova-2-lite-v1:0", "system", "prompt", max_tokens=16000)
+        kwargs = bedrock.return_value.converse.call_args.kwargs
+        self.assertEqual(kwargs["modelId"], "global.amazon.nova-2-lite-v1:0")
+        self.assertEqual(kwargs["inferenceConfig"]["maxTokens"], 16000)
+        converse("amazon.nova-lite-v1:0", "system", "prompt")
+        self.assertEqual(bedrock.return_value.converse.call_args.kwargs["modelId"], "amazon.nova-lite-v1:0")
+
+    def test_list_closed_with_brace_is_repaired(self):
+        from extraction_pipeline import parse_json
+        bad = '{"themes_found": [{"theme_id": "WATER"}, {"theme_id": "LAND"}}, "evidence": [{"q": "a, b",}]}'
+        out = parse_json(bad, None)
+        self.assertEqual([t["theme_id"] for t in out["themes_found"]], ["WATER", "LAND"])
+        self.assertEqual(out["evidence"][0]["q"], "a, b")
+
+    @patch("extraction_pipeline.converse")
+    def test_document_level_call_retries_then_parses(self, fake):
+        from extraction_pipeline import ask_json
+        fake.side_effect = [("Sure, here is the summary.", {"output_tokens": 5}),
+                            ('{"title": "Dewan\'s Address"}', {"output_tokens": 7})]
+        usage = {}
+        out = ask_json("mistral.ministral-3-8b-instruct", "sys", "text", 1500, usage, "Document understanding")
+        self.assertEqual(out["title"], "Dewan's Address")
+        self.assertEqual(fake.call_count, 2)
+        self.assertEqual(usage["output_tokens"], 12)
+
+
 if __name__ == "__main__":
     unittest.main()

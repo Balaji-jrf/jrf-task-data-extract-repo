@@ -25,6 +25,10 @@ MODEL_REGISTRY: dict[str, dict] = {
         "label": "Amazon Nova 2 Lite",
         "region": "ap-southeast-2",
         "max_tokens": 16000,
+        # No on-demand access in ap-southeast-2: Bedrock only serves it through the
+        # global cross-region inference profile. The registry key stays the same,
+        # so stored runs and the UI keep working.
+        "invoke_id": "global.amazon.nova-2-lite-v1:0",
     },
     "us.anthropic.claude-haiku-4-5-20251001-v1:0": {
         "label": "Claude Haiku 4.5 (US)",
@@ -51,6 +55,11 @@ def get_model(model_id: str) -> dict:
     if model_id not in MODEL_REGISTRY:
         raise ValueError(f"Unsupported model: {model_id}. Allowed: {list(MODEL_REGISTRY)}")
     return MODEL_REGISTRY[model_id]
+
+
+def invoke_id(model_id: str) -> str:
+    """The id Bedrock is called with: an inference profile where the model needs one."""
+    return get_model(model_id).get("invoke_id") or model_id
 
 
 def list_models() -> list[dict]:

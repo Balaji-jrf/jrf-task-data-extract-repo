@@ -90,6 +90,14 @@ Claude off on every chunk, so its runs came back empty while showing "completed"
   the middle and each half is asked again. If a half is still cut off, the items it finished are
   kept (`salvage_json`).
 - **Not JSON** (prose, reasoning, fences): asked once more with a reminder to return only JSON.
+- **Small slips** in otherwise complete JSON (a list closed with `}`, trailing commas) are
+  repaired (`repair_json`) before anything is retried. Nova 2 Lite does this on some chunks.
+- The two document-level calls (theme summaries, 4,000 tokens; document understanding,
+  1,500 tokens) go through `ask_json`: parse, repair or salvage, else ask once more.
+- **Inference profiles:** a model with no on-demand access in the region carries an
+  `invoke_id` in `extraction_models.py`. Nova 2 Lite is called as
+  `global.amazon.nova-2-lite-v1:0`; the Lambda role must allow that inference profile ARN and
+  the region-less foundation-model ARN `arn:aws:bedrock:::foundation-model/amazon.nova-2-lite-v1:0`.
 - Each chunk is recorded as `ok`, `recovered` or `failed`. If more than half the chunks failed
   (`MAX_FAILED_CHUNK_SHARE`), the job is marked failed and the run is listed as `unreliable`, so an
   unusable run is never mistaken for "the model found nothing".

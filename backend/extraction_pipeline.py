@@ -87,7 +87,7 @@ def converse(model_id: str, system_text: str, user_text: str, max_tokens: int = 
     for attempt in range(attempts):
         try:
             resp = client.converse(
-                modelId=model_id,
+                modelId=cfg.get("invoke_id") or model_id,
                 system=[{"text": system_text}],
                 messages=[{"role": "user", "content": [{"text": user_text}]}],
                 inferenceConfig={"maxTokens": min(max_tokens, cfg["max_tokens"]), "temperature": 0.1},
@@ -171,6 +171,47 @@ def salvage_json(text: str):
     return obj if isinstance(obj, dict) else None
 
 
+def repair_json(text: str):
+    """Fix the small slips models make in otherwise complete JSON: a list closed
+    with } instead of ] (or the reverse), and trailing commas before a closer.
+    Returns a dict or list, or None when the text still does not parse."""
+    cleaned = _strip_fences(text)
+    start = min([i for i in (cleaned.find("{"), cleaned.find("[")) if i >= 0], default=-1)
+    if start < 0:
+        return None
+    out, stack, in_str, esc = [], [], False, False
+    for ch in cleaned[start:]:
+        if in_str:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+        elif ch in "}]":
+            if not stack:
+                break
+            ch = stack.pop()  # the closer that was expected here
+            while out and out[-1] in " \n\r\t":
+                out.pop()
+            if out and out[-1] == ",":
+                out.pop()
+        out.append(ch)
+        if not stack:
+            break
+    out.extend(reversed(stack))
+    try:
+        return json.loads("".join(out))
+    except json.JSONDecodeError:
+        return None
+
+
 def parse_json(text: str, fallback):
     cleaned = (text or "").strip()
     if cleaned.startswith("```"):
@@ -184,7 +225,13 @@ def parse_json(text: str, fallback):
             try:
                 return json.loads(cleaned[s:e + 1])
             except json.JSONDecodeError:
-                continue
+                pass
+        if start_char == "{":
+            # A complete object with a slip in it (e.g. a list closed with "}"):
+            # repair it before falling back to an inner list.
+            repaired = repair_json(cleaned)
+            if repaired is not None:
+                return repaired
     _LOG.warning("Could not parse model JSON: %.300s", text)
     return fallback
 
@@ -640,6 +687,27 @@ def _aggregate_themes(themes: list[dict], chunk_themes: list[dict], evidence: li
     return out
 
 
+def ask_json(model_id: str, system: str, text: str, max_tokens: int, usage: dict, what: str) -> dict:
+    """A document-level call (theme summaries, document understanding) that must
+    come back as a JSON object: parse, else repair or salvage, else ask once more."""
+    raw, u = converse(model_id, system, text, max_tokens=max_tokens)
+    _add_usage(usage, u)
+    parsed = parse_json(raw, None)
+    if not isinstance(parsed, dict):
+        parsed = salvage_json(raw)
+    if not isinstance(parsed, dict):
+        raw, u = converse(model_id, system, f"{text}\n\nReturn ONLY the JSON object described above. No other text.",
+                          max_tokens=max_tokens)
+        _add_usage(usage, u)
+        parsed = parse_json(raw, None)
+        if not isinstance(parsed, dict):
+            parsed = salvage_json(raw)
+    if not isinstance(parsed, dict):
+        _LOG.warning("%s: unusable answer from %s (stop %s): %.300s", what, model_id, u.get("stop_reason"), raw)
+        return {}
+    return parsed
+
+
 def _synthesise_theme_summaries(themes_out: list[dict], evidence: list[dict], model_id: str, usage: dict):
     blocks = []
     for t in themes_out:
@@ -651,10 +719,9 @@ def _synthesise_theme_summaries(themes_out: list[dict], evidence: list[dict], mo
     if not blocks:
         return
     try:
-        raw, u = converse(model_id, THEME_SYNTHESIS_SYSTEM, "\n\n".join(blocks)[:24000], max_tokens=2500)
-        _add_usage(usage, u)
-        summaries = parse_json(raw, {})
-        if isinstance(summaries, dict):
+        summaries = ask_json(model_id, THEME_SYNTHESIS_SYSTEM, "\n\n".join(blocks)[:24000], 4000, usage,
+                             "Theme synthesis")
+        if summaries:
             for t in themes_out:
                 text = summaries.get(t["theme_id"])
                 if isinstance(text, str) and text.strip():
@@ -727,10 +794,8 @@ def assemble_result(chunks: list[dict], done: dict, model_id: str, themes: list[
 
     understanding = {}
     try:
-        raw, u = converse(model_id, DOC_UNDERSTANDING_SYSTEM, _document_sample(chunks), max_tokens=800)
-        _add_usage(usage, u)
-        parsed = parse_json(raw, {})
-        understanding = parsed if isinstance(parsed, dict) else {}
+        understanding = ask_json(model_id, DOC_UNDERSTANDING_SYSTEM, _document_sample(chunks), 1500, usage,
+                                 "Document understanding")
     except Exception as exc:
         _LOG.warning("Document understanding skipped: %s", exc)
 

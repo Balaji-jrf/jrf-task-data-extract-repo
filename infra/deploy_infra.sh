@@ -112,7 +112,9 @@ aws iam put-role-policy \
         \"Action\": [\"bedrock:InvokeModel\"],
         \"Resource\": [
           \"arn:aws:bedrock:$REGION::foundation-model/*\",
-          \"arn:aws:bedrock:us-west-2::foundation-model/*\"
+          \"arn:aws:bedrock:us-west-2::foundation-model/*\",
+          \"arn:aws:bedrock:$REGION:$ACCOUNT:inference-profile/global.amazon.nova-2-lite-v1:0\",
+          \"arn:aws:bedrock:::foundation-model/amazon.nova-2-lite-v1:0\"
         ]
       },
       {
