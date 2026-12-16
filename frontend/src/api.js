@@ -46,6 +46,17 @@ export async function fetchSourceDocument(document_id) {
   return _get(`/document/${encodeURIComponent(document_id)}?lite=1`);
 }
 
+// OCR text per page (works for scanned PDFs that have no text layer). Cached per document.
+const pageTextCache = {};
+export function fetchPageText(document_id) {
+  if (!pageTextCache[document_id]) {
+    pageTextCache[document_id] = _get(`/api/extraction/evaluation/${encodeURIComponent(document_id)}/pages`)
+      .then(d => d.pages || [])
+      .catch(err => { delete pageTextCache[document_id]; throw err; });
+  }
+  return pageTextCache[document_id];
+}
+
 // ── Extraction API ────────────────────────────────────────────────────────────
 export async function fetchExtractionModels() {
   const data = await _get('/api/extraction/models');

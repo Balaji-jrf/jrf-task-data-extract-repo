@@ -667,6 +667,12 @@ def _evaluation_route(method: str, raw_path: str, event: dict):
             return _resp(200, _evaluation_table())
         if method == "GET" and len(parts) == 1:
             return _resp(200, _evaluation_table(parts[0]))
+        if method == "GET" and len(parts) == 2 and parts[1] == "pages":
+            # OCR text per page, so the PDF viewer can search scanned (image-only) PDFs.
+            data = _load_pages(parts[0], _auth_token(event))
+            return _resp(200, {"document_id": parts[0], "total_pages": data.get("total_pages"),
+                               "pages": [{"page": p.get("page"), "printed": p.get("printed"), "text": p.get("text", "")}
+                                         for p in data.get("pages", [])]})
         if len(parts) == 3 and parts[2] == "judge":
             document_id, job_id = parts[0], parts[1]
             key = f"{ev.EVAL_PREFIX}/judge/{job_id}.json"
