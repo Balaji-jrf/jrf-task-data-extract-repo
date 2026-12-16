@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import './RelationshipMap.css';
 import { fetchSourceDocument } from '../api';
 import ResizeHandle from './ResizeHandle';
 

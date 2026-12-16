@@ -1,28 +1,34 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import App from './App';
 
-jest.mock('./components/ExtractTab', () => ({
+jest.mock('react-pdf', () => ({
   __esModule: true,
-  default: () => null,
+  Document: () => null,
+  Page: () => null,
+  pdfjs: { GlobalWorkerOptions: {} },
 }));
-jest.mock('./components/ResultsTab', () => ({
-  __esModule: true,
-  default: () => null,
-}));
-jest.mock('./components/CompareTab', () => ({
-  __esModule: true,
-  default: () => null,
-}));
-jest.mock('./components/QATab', () => ({
-  __esModule: true,
-  default: () => <div>Research Q&amp;A content</div>,
+jest.mock('react-pdf/dist/Page/TextLayer.css', () => ({}), { virtual: true });
+jest.mock('react-pdf/dist/Page/AnnotationLayer.css', () => ({}), { virtual: true });
+
+jest.mock('./api', () => ({
+  setEmbeddedToken: () => {},
+  fetchDocuments: () => Promise.resolve([
+    { document_id: 'd1', doc_name: 'Dewan Address 1913', doc_tag: 'Historical Document', total_pages: 17, uploaded_at: '2026-12-01' },
+  ]),
+  fetchExtractionModels: () => Promise.resolve([{ model_id: 'amazon.nova-lite-v1:0', label: 'Amazon Nova Lite' }]),
+  fetchExtractionResults: () => Promise.resolve([]),
+  fetchFullResult: () => Promise.resolve(null),
+  fetchSourceDocument: () => Promise.resolve({}),
+  chatWithDocument: () => Promise.resolve({}),
+  startExtraction: () => Promise.resolve({}),
+  pollJobUntilDone: () => Promise.resolve({}),
 }));
 
-test('opens the cross-document research Q&A tab', () => {
+beforeEach(() => localStorage.clear());
+
+test('shows the document library with documents from the API', async () => {
   render(<App />);
-
-  expect(screen.getByRole('heading', { name: 'Data Extraction' })).toBeInTheDocument();
-  fireEvent.click(screen.getByRole('button', { name: 'Research Q&A' }));
-
-  expect(screen.getByText('Research Q&A content')).toBeInTheDocument();
+  expect(screen.getByRole('heading', { name: 'Document library' })).toBeInTheDocument();
+  await waitFor(() => expect(screen.getAllByText('Dewan Address 1913').length).toBeGreaterThan(0));
+  expect(screen.getAllByRole("button", { name: /New extraction/ }).length).toBe(2);
 });

@@ -3,7 +3,12 @@ const API_URL =
   process.env.REACT_APP_API_URL ||
   'https://o0dqnexpsg.execute-api.ap-southeast-2.amazonaws.com/prod';
 
+// Token handed over by the parent BREATHE shell when embedded as a tab.
+let embeddedToken = null;
+export function setEmbeddedToken(token) { embeddedToken = token || null; }
+
 function _authHeader() {
+  if (embeddedToken) return { Authorization: `Bearer ${embeddedToken}` };
   try {
     const stored = JSON.parse(localStorage.getItem('breathe_auth'));
     if (stored?.token) return { Authorization: `Bearer ${stored.token}` };
