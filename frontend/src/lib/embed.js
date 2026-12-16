@@ -3,6 +3,7 @@ import { setEmbeddedToken } from '../api';
 
 // Origins allowed to embed this app and hand it a session token.
 const DEFAULT_PARENT_ORIGINS = [
+  'https://breathe-task1.skillrouteai.com',
   'https://jrf-nlp-pipeline.skillrouteai.com',
   'http://localhost:3000',
 ];
