@@ -322,7 +322,8 @@ def stamp_reference(new: dict, old: dict | None, now: str) -> dict:
     before = {it["id"]: it for it in (old or {}).get("items") or []}
     for it in new["items"]:
         prev = before.get(it["id"])
-        it["added_at"] = prev.get("added_at") if prev and prev.get("added_at") else now
+        same = prev and prev.get("added_at") and prev.get("text") == it["text"] and prev.get("section") == it["section"]
+        it["added_at"] = prev["added_at"] if same else now  # an edited item counts as new
     new["first_review_at"] = (old or {}).get("first_review_at")
     new["created_at"] = (old or {}).get("created_at") or now
     return new

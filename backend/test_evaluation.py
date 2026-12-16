@@ -121,10 +121,18 @@ class HumanMetricTests(unittest.TestCase):
         self.assertIsNone(ev.human_metrics(review, RESULT)["recall"])
 
     def test_reference_items_added_after_first_review_are_left_out(self):
-        old = {"items": [{"id": "R001", "added_at": "2026-12-16T10:00:00+00:00"}], "first_review_at": "2026-12-16T11:00:00+00:00"}
-        new = ev.stamp_reference({"items": [{"id": "R001"}, {"id": "R002"}]}, old, "2026-12-16T12:00:00+00:00")
+        old = {"items": [{"id": "R001", "section": "events", "text": "a", "added_at": "2026-12-16T10:00:00+00:00"}],
+               "first_review_at": "2026-12-16T11:00:00+00:00"}
+        new = ev.stamp_reference({"items": [{"id": "R001", "section": "events", "text": "a"},
+                                            {"id": "R002", "section": "events", "text": "c"}]}, old, "2026-12-16T12:00:00+00:00")
         self.assertEqual(new["items"][0]["added_at"], "2026-12-16T10:00:00+00:00")
         self.assertEqual(ev.blind_reference_ids(new), ["R001"])
+
+    def test_edited_reference_item_counts_as_new(self):
+        old = {"items": [{"id": "R001", "section": "events", "text": "a", "added_at": "2026-12-16T10:00:00+00:00"}],
+               "first_review_at": "2026-12-16T11:00:00+00:00"}
+        new = ev.stamp_reference({"items": [{"id": "R001", "section": "events", "text": "b"}]}, old, "2026-12-16T12:00:00+00:00")
+        self.assertEqual(ev.blind_reference_ids(new), [])
 
     def test_empty_reviews_are_not_counted(self):
         self.assertIsNone(ev.combine_human([{"reviewed": 0, "ratings": {}}]))
@@ -183,6 +191,7 @@ class RouteTests(unittest.TestCase):
         r = processor.lambda_handler(_event("GET", "/api/extraction/evaluation/d1/j1/reviews"), None)
         self.assertEqual(json.loads(r["body"])["mine"]["ratings"], {"accuracy": 5})
 
+        self.assertIn("first_review_at", self.store["jrf-task/evaluation/references/d1/soumya.json"])  # set on first look at AI output
         r = processor.lambda_handler(_event("POST", "/api/extraction/evaluation/d1/reference", {
             "items": [{"section": "evidence", "text": "Tank repairs funded by the Durbar", "page": 4}]}), None)
         self.assertEqual(json.loads(r["body"])["reference"]["items"][0]["id"], "R001")

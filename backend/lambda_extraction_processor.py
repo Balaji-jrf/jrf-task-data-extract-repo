@@ -645,6 +645,17 @@ def _signed_in_user(token: str | None) -> str | None:
         return None
 
 
+def _mark_ai_seen(document_id: str, reviewer: str) -> dict:
+    """Record the first time this reviewer saw AI output for the document. Reference
+    items added or edited after it don't count toward recall."""
+    key = f"{ev.EVAL_PREFIX}/references/{document_id}/{reviewer}.json"
+    reference = _s3_json(key) or {"items": [], "pages_done": [], "reviewer": reviewer, "document_id": document_id}
+    if not reference.get("first_review_at"):
+        reference["first_review_at"] = ev._now()
+        _put_json(key, reference)
+    return reference
+
+
 def _evaluation_route(method: str, raw_path: str, event: dict):
     """/api/extraction/evaluation[...] routes. Returns a response, or None when the path is not one of them."""
     path = raw_path.rstrip("/")
@@ -694,6 +705,8 @@ def _evaluation_route(method: str, raw_path: str, event: dict):
             if method == "GET":
                 account = _signed_in_user(_auth_token(event))
                 reviewer = ev.clean_reviewer(account) if account else None
+                if reviewer:
+                    _mark_ai_seen(document_id, reviewer)  # opening a run shows its AI output
                 reviews = [r for r in (_s3_json(k) for k in _list_keys(prefix)) if r]
                 mine = next((r for r in reviews if reviewer and r.get("reviewer") == reviewer), None)
                 return _resp(200, {"reviews": [{k: v for k, v in r.items() if k in ("reviewer", "updated_at", "metrics")}
@@ -708,11 +721,7 @@ def _evaluation_route(method: str, raw_path: str, event: dict):
                 if not result:
                     return _resp(404, {"detail": "Run not found"})
                 review = ev.clean_review(body)
-                ref_key = f"{ev.EVAL_PREFIX}/references/{document_id}/{reviewer}.json"
-                reference = _s3_json(ref_key) or {}
-                if reference and not reference.get("first_review_at"):
-                    reference["first_review_at"] = ev._now()  # items added after this saw AI output
-                    _put_json(ref_key, reference)
+                reference = _mark_ai_seen(document_id, reviewer)
                 blind_ids = set(ev.blind_reference_ids(reference))
                 review["reference_found"] = {k: v for k, v in review["reference_found"].items() if k in blind_ids}
                 review["reference_total"] = len(blind_ids)
