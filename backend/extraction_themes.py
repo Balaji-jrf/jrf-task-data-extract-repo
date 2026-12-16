@@ -1,13 +1,14 @@
 """
 extraction_themes.py — the research themes an extraction run looks for.
 
-Themes come from the DynamoDB table the main app's Entity Schema edits
-(`jrf-task-data-EntityTaxonomy`, env TAXONOMY_TABLE). Only rows with
-`is_active == true` are used; rows whose key starts with "__" are app settings.
-If the table cannot be read or has no active theme, the built-in BREATHE list
-below is used and the run records `theme_source: "builtin"`.
+By default every run uses the 18 BREATHE research themes below (T01-T18), the
+fixed theme set for the evaluation study, and records `theme_source: "builtin"`.
 
-Set THEME_SOURCE=builtin to always use the built-in list.
+Set THEME_SOURCE=dynamodb to read themes from the table the main app's Entity
+Schema edits (`jrf-task-data-EntityTaxonomy`, env TAXONOMY_TABLE) instead. Only
+rows with `is_active == true` are used; rows whose key starts with "__" are app
+settings. If that table cannot be read or has no active theme, the built-in list
+is used.
 """
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ _LOG = logging.getLogger(__name__)
 
 AWS_REGION = os.environ.get("AWS_REGION", "ap-southeast-2")
 TAXONOMY_TABLE = os.environ.get("TAXONOMY_TABLE", "jrf-task-data-EntityTaxonomy")
-THEME_SOURCE = os.environ.get("THEME_SOURCE", "dynamodb").strip().lower()
+THEME_SOURCE = os.environ.get("THEME_SOURCE", "builtin").strip().lower()
 
 BUILTIN_THEMES = [
     {"id": "T01", "name": "Princely-state governance and political authority"},
@@ -67,7 +68,7 @@ def themes_from_rows(rows: list[dict]) -> list[dict]:
 
 def load_themes(table=None) -> tuple[list[dict], str]:
     """Return (themes, source) where source is "dynamodb" or "builtin"."""
-    if THEME_SOURCE == "builtin":
+    if THEME_SOURCE != "dynamodb":
         return [dict(t) for t in BUILTIN_THEMES], "builtin"
     try:
         table = table or boto3.resource("dynamodb", region_name=AWS_REGION).Table(TAXONOMY_TABLE)

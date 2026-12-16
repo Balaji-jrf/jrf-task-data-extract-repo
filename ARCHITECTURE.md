@@ -101,7 +101,7 @@ built-in theme list.
 | `JOBS_TABLE`, `RESULTS_TABLE` | `jrf-task-extraction-Jobs`, `-Results` | Tables |
 | `DOCUMENTS_TABLE` | `jrf-task-ocr-DocumentOCR` | OCR metadata |
 | `TAXONOMY_TABLE` | `jrf-task-data-EntityTaxonomy` | Theme source |
-| `THEME_SOURCE` | `dynamodb` | Set `builtin` to force the 18 built-in themes |
+| `THEME_SOURCE` | `builtin` | The 18 BREATHE research themes (T01-T18), fixed for the evaluation study. Set `dynamodb` to use the Entity Schema themes instead |
 | `S3_BUCKET` | shared bucket | |
 | `OCR_API_BASE_URL` | the API base URL | Fallback OCR fetch |
 | `MAX_CHUNK_CHARS` | `14000` | Chunk size |

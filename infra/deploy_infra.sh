@@ -112,7 +112,10 @@ aws iam put-role-policy \
         \"Action\": [\"bedrock:InvokeModel\"],
         \"Resource\": [
           \"arn:aws:bedrock:$REGION::foundation-model/*\",
+          \"arn:aws:bedrock:us-east-1::foundation-model/*\",
+          \"arn:aws:bedrock:us-east-2::foundation-model/*\",
           \"arn:aws:bedrock:us-west-2::foundation-model/*\",
+          \"arn:aws:bedrock:us-east-1:$ACCOUNT:inference-profile/us.anthropic.*\",
           \"arn:aws:bedrock:$REGION:$ACCOUNT:inference-profile/global.amazon.nova-2-lite-v1:0\",
           \"arn:aws:bedrock:::foundation-model/amazon.nova-2-lite-v1:0\"
         ]
@@ -152,6 +155,7 @@ ENV_PROCESSOR="Variables={
   OCR_API_BASE_URL=$OCR_API_URL,
   DOCUMENTS_TABLE=jrf-task-ocr-DocumentOCR,
   TAXONOMY_TABLE=jrf-task-data-EntityTaxonomy,
+  THEME_SOURCE=builtin,
   MAX_CHUNK_CHARS=14000,
   EXTRACTION_MAX_CONCURRENCY=4,
   ALLOWED_ORIGIN=$ALLOWED_ORIGIN

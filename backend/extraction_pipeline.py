@@ -308,8 +308,10 @@ Do not invent anything that is not in the excerpts."""
 
 
 THEME_SYNTHESIS_SYSTEM = """You write document-level research summaries. For each theme you get grounded evidence
-statements (with pages) from one document. Return ONLY a JSON object mapping theme_id to a 2-4 sentence summary that
-says what the document shows for that theme, citing pages like (p. 12). Use only the given statements."""
+statements (with pages) from one document. For each theme write a 2-4 sentence summary that says what the document
+shows for that theme, citing pages like (p. 12). Use only the given statements.
+Return ONLY JSON in exactly this shape, each summary a plain string:
+{"summaries": [{"theme_id": "T01", "summary": "The document shows ... (p. 3)."}]}"""
 
 
 # ── Validation helpers ───────────────────────────────────────────────────────
@@ -708,6 +710,26 @@ def ask_json(model_id: str, system: str, text: str, max_tokens: int, usage: dict
     return parsed
 
 
+def theme_summaries_from(answer) -> dict[str, str]:
+    """Accept the shapes models actually return: {"summaries": [{theme_id, summary}]},
+    a plain {theme_id: "text"} map, or {theme_id: {"summary": "text"}}."""
+    out: dict[str, str] = {}
+    if not isinstance(answer, dict):
+        return out
+    items = answer.get("summaries")
+    if isinstance(items, list):
+        for it in items:
+            if isinstance(it, dict) and isinstance(it.get("summary"), str) and it.get("theme_id"):
+                out[str(it["theme_id"])] = it["summary"].strip()
+        return out
+    for key, val in answer.items():
+        if isinstance(val, dict):
+            val = val.get("summary") or next((v for v in val.values() if isinstance(v, str)), None)
+        if isinstance(val, str) and val.strip():
+            out[str(key)] = val.strip()
+    return out
+
+
 def _synthesise_theme_summaries(themes_out: list[dict], evidence: list[dict], model_id: str, usage: dict):
     blocks = []
     for t in themes_out:
@@ -721,11 +743,11 @@ def _synthesise_theme_summaries(themes_out: list[dict], evidence: list[dict], mo
     try:
         summaries = ask_json(model_id, THEME_SYNTHESIS_SYSTEM, "\n\n".join(blocks)[:24000], 4000, usage,
                              "Theme synthesis")
-        if summaries:
-            for t in themes_out:
-                text = summaries.get(t["theme_id"])
-                if isinstance(text, str) and text.strip():
-                    t["summary"] = _words(text, 1200)
+        found = theme_summaries_from(summaries)
+        for t in themes_out:
+            text = found.get(t["theme_id"])
+            if text:
+                t["summary"] = _words(text, 1200)
     except Exception as exc:
         _LOG.warning("Theme synthesis skipped: %s", exc)
 

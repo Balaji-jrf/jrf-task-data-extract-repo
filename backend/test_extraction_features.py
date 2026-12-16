@@ -403,6 +403,13 @@ class ModelQuirkTests(unittest.TestCase):
         self.assertEqual(fake.call_count, 2)
         self.assertEqual(usage["output_tokens"], 12)
 
+    def test_theme_summaries_accept_several_shapes(self):
+        from extraction_pipeline import theme_summaries_from
+        self.assertEqual(theme_summaries_from({"summaries": [{"theme_id": "T01", "summary": "A (p. 2)."}]}), {"T01": "A (p. 2)."})
+        self.assertEqual(theme_summaries_from({"T02": "B"}), {"T02": "B"})
+        self.assertEqual(theme_summaries_from({"T03": {"summary": "C"}}), {"T03": "C"})
+        self.assertEqual(theme_summaries_from(None), {})
+
 
 if __name__ == "__main__":
     unittest.main()
