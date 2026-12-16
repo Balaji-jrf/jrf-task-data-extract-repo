@@ -109,7 +109,7 @@ built-in theme list.
 | `CHUNK_MAX_TOKENS` | `12000` | Output budget per chunk call, capped by each model's own limit in `extraction_models.py` |
 | `MAX_FAILED_CHUNK_SHARE` | `0.5` | A run with more unreadable chunks than this is marked failed (`run_status: unreliable`) |
 | `MIN_EVIDENCE_CONFIDENCE` | `0.6` | Evidence below this is dropped |
-| `WORKER_SAFETY_SECONDS` | `150` | Stop and hand over this long before the Lambda timeout |
+| `WORKER_SAFETY_SECONDS` | `330` | Stop and hand over this long before the Lambda timeout |
 | `WORKER_MAX_SEGMENTS` | `12` | Maximum hand-overs per job |
 | `CHAT_CONTEXT_CHARS` | `42000` | Source text budget per question |
 

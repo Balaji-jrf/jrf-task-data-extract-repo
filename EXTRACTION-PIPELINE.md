@@ -144,7 +144,7 @@ worker:
 1. Exits if the job is already completed/failed or the event's segment is stale.
 2. Loads the OCR, themes and chunks, plus any saved progress from
    `jrf-task/extractions/_state/{job}.json`.
-3. Extracts chunks until `WORKER_SAFETY_SECONDS` (150 s) before the Lambda timeout,
+3. Extracts chunks until `WORKER_SAFETY_SECONDS` (330 s; a long answer can take ~5 min) before the Lambda timeout,
    saving progress and updating `chunks_done / chunks_total / stage` on the job.
 4. If chunks remain, it invokes itself with `segment + 1` (at most
    `WORKER_MAX_SEGMENTS`, 12) and stops. Otherwise it assembles, saves the result,

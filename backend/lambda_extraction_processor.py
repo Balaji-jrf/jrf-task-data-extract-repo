@@ -58,7 +58,7 @@ S3_BUCKET          = os.environ.get("S3_BUCKET", "jrf-task-ocr-931092012939-ap-s
 OCR_API_BASE       = os.environ.get("OCR_API_BASE_URL",
                                     "https://o0dqnexpsg.execute-api.ap-southeast-2.amazonaws.com/prod")
 ALLOWED_ORIGIN     = os.environ.get("ALLOWED_ORIGIN", "*")
-SAFETY_MS          = int(os.environ.get("WORKER_SAFETY_SECONDS", "150")) * 1000
+SAFETY_MS          = int(os.environ.get("WORKER_SAFETY_SECONDS", "330")) * 1000  # a 16K-token answer can take ~5 min
 MAX_SEGMENTS       = int(os.environ.get("WORKER_MAX_SEGMENTS", "12"))
 STATE_PREFIX       = "jrf-task/extractions/_state"
 
