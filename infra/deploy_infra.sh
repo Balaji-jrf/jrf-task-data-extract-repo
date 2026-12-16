@@ -253,6 +253,9 @@ declare -A ROUTES=(
   ["GET /api/extraction/compare/{document_id}"]="$RETR_INT"
   ["GET /api/extraction/documents"]="$PROC_INT"
   ["POST /api/extraction/chat"]="$PROC_INT"
+  ["GET /api/extraction/evaluation"]="$PROC_INT"
+  ["GET /api/extraction/evaluation/{proxy+}"]="$PROC_INT"
+  ["POST /api/extraction/evaluation/{proxy+}"]="$PROC_INT"
 )
 
 for ROUTE_KEY in "${!ROUTES[@]}"; do
