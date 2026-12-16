@@ -14,8 +14,8 @@ npm run build             # production build in build/
 ```
 
 `REACT_APP_API_URL` overrides the API base URL (default: the shared
-`jrf-task-ocr-api` in ap-southeast-2). Deployed by Amplify from branch
-`claude/project-thread-cusw5s` to https://data-extract.skillrouteai.com.
+`jrf-task-ocr-api` in ap-southeast-2). Deployed by Amplify from `main` to
+https://data-extract.skillrouteai.com.
 
 ## Embedding
 
@@ -37,8 +37,9 @@ src/
     useResult.js            Cached hooks: useRuns(documentId), useResult(documentId, jobId)
     embed.js                Parent-frame handshake
     useSourceUrl.js         Presigned source PDF URL for a document
+    metrics.js              Plain-language definitions of every evaluation metric, ratings, error types
   components/
-    Sidebar.js              Documents grouped by tag, search, New extraction
+    Sidebar.js              Documents grouped by tag, search, New extraction, Evaluation
     NewExtraction.js        Pick documents and a model, start runs, live progress (stage, chunks)
     RunsPanel.js            Every run of the open document, model filter chips
     sections.js             Overview, Themes, Evidence, Entities, Relationships, Timeline,
@@ -53,9 +54,16 @@ src/
       ReaderView.js         PDF with everything cited on the current page
       CompareView.js        Two runs or two documents side by side, theme alignment strip
       AskView.js            Q&A with inline [S#] citations and verified quotations
+      EvaluationView.js     Evaluation: model table, bar charts, theme heatmap, every run, metric guide
+      HumanReview.js        Step 1 historian reference, step 2 blind item-by-item review beside the PDF
+      Evaluation.css        Styles for the two files above
 ```
 
 ## Behaviour notes
+
+- **Evaluation**: opened from the sidebar (all documents) or the **Evaluate** view of a
+  document. Saving a reference, a review or starting the AI check needs the BREATHE
+  token, so use it inside Knowledge Vault in the main app. Formulas: `../EVALUATION.md`.
 
 - **Runs**: listed under the section rail, newest first, with model, date and
   time, evidence count, themes found, run time and tokens when the backend

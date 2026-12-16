@@ -90,6 +90,12 @@ export default function EvaluationView({ docs, documentId, reviewer, onReviewer 
       )}
 
       {state.error && <div className="eval-error">{state.error}</div>}
+      {tab === 'results' && (
+        <p className="tab-intro"><strong>How to use:</strong> numbers in the first columns are measured on every run automatically. For faithfulness and theme relevance, press <strong>Run AI check</strong> on a run in “Every run” below. Precision, recall and F1 appear once the historian has reviewed a run in <strong>Human review</strong>. Hover any column name for its meaning.</p>
+      )}
+      {tab === 'human' && (
+        <p className="tab-intro"><strong>Step 1, My reference:</strong> read the document and write down the correct facts yourself, before seeing any AI output. <strong>Step 2, Review a run:</strong> check one AI run item by item. With <strong>Blind review</strong> on, the model's name is hidden (shown as “Output 3F”), so you judge the work without knowing which AI made it.</p>
+      )}
 
       {tab === 'results' && (
         state.loading && !data ? <div className="eval-loading">Loading evaluation results…</div> : (
@@ -191,11 +197,11 @@ function Results({ runs, onJudge, onReview }) {
                   <td><Score v={m.grounding_rate} /></td>
                   <td>{pct(m.theme_coverage)}</td>
                   <td>{pct(m.consistency)}</td>
-                  <td><Score v={m.faithfulness} empty="not checked" /></td>
-                  <td><Score v={m.theme_relevance} empty="not checked" /></td>
-                  <td><Score v={m.precision} empty="not reviewed" /></td>
-                  <td><Score v={m.recall} empty="not reviewed" /></td>
-                  <td><Score v={m.f1} empty="not reviewed" strong /></td>
+                  <td><Score v={m.faithfulness} empty="AI check not run" /></td>
+                  <td><Score v={m.theme_relevance} empty="AI check not run" /></td>
+                  <td><Score v={m.precision} empty="no review yet" /></td>
+                  <td><Score v={m.recall} empty="no review yet" /></td>
+                  <td><Score v={m.f1} empty="no review yet" strong /></td>
                   <td>{secs(m.seconds_per_page)}</td>
                   <td>{usd(m.cost_usd)}</td>
                 </tr>
@@ -218,7 +224,7 @@ function Results({ runs, onJudge, onReview }) {
       <section className="eval-card">
         <header>
           <h2>Every run</h2>
-          <p>Use “Run AI check” to measure faithfulness for a run (about a minute), and “Review” to open it in the historian's review screen.</p>
+          <p>Each extraction you have run, newest first. Press “Run AI check” to measure faithfulness and theme relevance for that run (under a minute), and “Review” to open it in the historian's review screen. Grey rows are older or unreliable runs that are left out of the averages.</p>
         </header>
         <div className="table-scroll">
           <table className="eval-table runs">
@@ -242,9 +248,9 @@ function Results({ runs, onJudge, onReview }) {
                   <td><Score v={r.grounding_rate} empty="older run" /></td>
                   <td>{r.judge?.status === 'running' ? <span className="muted">checking…</span>
                     : r.judge?.status === 'failed' ? <span className="muted" title={r.judge.error}>failed</span>
-                      : <Score v={r.judge?.faithfulness} empty="–" />}</td>
+                      : <Score v={r.judge?.faithfulness} empty="not run" />}</td>
                   <td><Score v={r.judge?.theme_relevance} empty="–" /></td>
-                  <td><Score v={r.human?.f1} empty="–" /></td>
+                  <td><Score v={r.human?.f1} empty="no review" /></td>
                   <td>{secs(r.duration_seconds)}</td>
                   <td>{usd(r.cost_usd)}</td>
                   <td className="actions">

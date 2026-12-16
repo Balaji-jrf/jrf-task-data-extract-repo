@@ -52,12 +52,14 @@ headings`) used by Q&A. It is cached at `jrf-task/extractions/{doc}/pages-layout
 
 ## 3. Themes (`extraction_themes.py`)
 
-Every run uses the 18 BREATHE research themes T01–T18 by default (`THEME_SOURCE=builtin`).
-This is the fixed theme set for the evaluation study, so runs stay comparable. Setting
-`THEME_SOURCE=dynamodb` switches to the Entity Schema in the main app (DynamoDB
-`jrf-task-data-EntityTaxonomy`): only active rows, keys starting `__` (settings) skipped,
-each theme's name, keywords and guidance written into the prompt. Every result records
-`theme_source` and the `theme_catalogue` it was run with, so old runs stay interpretable.
+The 18 BREATHE research themes T01–T18 are the fixed theme set for the evaluation study.
+They are rows in the Entity Schema table (DynamoDB `jrf-task-data-EntityTaxonomy`), and the
+live processor reads them there (`THEME_SOURCE=dynamodb`). Only active rows are used, and keys
+starting with `__` (settings) are skipped. Each theme's name, description (with its research
+questions), keywords and guidance are written into the prompt. With `THEME_SOURCE=builtin`, or
+if the table can't be read, the same 18 names are used from code, without descriptions. Every
+result records `theme_source` and the `theme_catalogue` it was run with, so old runs stay
+interpretable.
 
 ## 4. Per-chunk extraction (`extraction_pipeline.py`)
 
