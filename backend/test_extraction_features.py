@@ -291,6 +291,83 @@ class RetrievalTests(unittest.TestCase):
         self.assertEqual(set(out["theme_comparison"][0]["runs"]), {"a", "b"})
 
 
+class RobustAnswerTests(unittest.TestCase):
+    """Cut-off and non-JSON answers (the cause of empty Claude/Mistral runs)."""
+
+    def setUp(self):
+        ocr = {"layout": [{"type": "text", "page": p, "text": f"Verbatim source phrase number {p} about tanks. " + "filler " * 300,
+                           "bbox": [0, 0.1, 1, 0.2]} for p in range(1, 5)]}
+        self.chunk = list(chunk_ocr(ocr, "d", max_chars=20000))[0]
+
+    @staticmethod
+    def _answer(pages):
+        return json.dumps({"evidence": [{"theme_id": "WATER", "page": p, "statement": "x", "confidence": 0.9,
+                                         "quotation": f"verbatim source phrase number {p} about tanks"} for p in pages]})
+
+    def test_salvage_keeps_completed_items(self):
+        full = self._answer([1, 2, 3])
+        cut = full[: full.rfind("{") + 25]  # third item cut mid-way
+        got = pipeline.salvage_json(cut)
+        self.assertEqual([e["page"] for e in got["evidence"]], [1, 2])
+        self.assertIsNone(pipeline.salvage_json('{"evidence": [{"theme_id": "WA'))
+        self.assertEqual(pipeline.salvage_json('{"themes_found": [], "evidence": [{"a": "}"}, {"b'), {"themes_found": [], "evidence": [{"a": "}"}]})
+
+    def test_parse_ignores_reasoning_and_fences(self):
+        self.assertEqual(pipeline.parse_json('<think>hmm {x}</think>\n```json\n{"a": 1}\n```', None), {"a": 1})
+
+    @patch("extraction_pipeline.converse")
+    def test_cut_off_answer_is_split_and_rerun(self, fake):
+        calls = []
+
+        def answer(_m, _s, user, max_tokens=0):
+            calls.append(user)
+            if len(calls) == 1:  # whole excerpt: cut off
+                return self._answer([1, 2])[:60], {"stop_reason": "max_tokens", "output_tokens": max_tokens}
+            pages = sorted({int(x.split("]]")[0].split()[0]) for x in user.split("[[PAGE ")[1:]})
+            return self._answer(pages), {"stop_reason": "end_turn", "output_tokens": 50}
+
+        fake.side_effect = answer
+        res = pipeline._extract_one(self.chunk, "us.anthropic.claude-haiku-4-5-20251001-v1:0", "sys", THEME_IDS)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(sorted(e["page"] for e in res["evidence"]), [1, 2, 3, 4])
+        self.assertEqual(res["stats"]["status"], "recovered")
+        self.assertTrue(res["stats"]["truncated"])
+        self.assertEqual(fake.call_args.kwargs["max_tokens"], 12000)
+
+    @patch("extraction_pipeline.converse")
+    def test_non_json_answer_is_retried_once(self, fake):
+        fake.side_effect = [("Sure! Here are the findings.", {"stop_reason": "end_turn"}),
+                            (self._answer([1]), {"stop_reason": "end_turn"})]
+        res = pipeline._extract_one(self.chunk, "mistral.ministral-3-8b-instruct", "sys", THEME_IDS)
+        self.assertEqual(len(res["evidence"]), 1)
+        self.assertEqual(res["stats"]["retried"], 1)
+        self.assertLessEqual(fake.call_args.kwargs["max_tokens"], 8000)
+
+    @patch("extraction_pipeline.converse")
+    def test_unreadable_run_is_marked_unreliable(self, fake):
+        fake.return_value = ("no json here", {"stop_reason": "end_turn"})
+        done = {str(self.chunk["chunk_index"]): pipeline._extract_one(self.chunk, "amazon.nova-lite-v1:0", "sys", THEME_IDS)}
+        self.assertEqual(done[str(self.chunk["chunk_index"])]["stats"]["status"], "failed")
+        with patch("extraction_pipeline.converse", return_value=("{}", {})):
+            result = assemble_result([self.chunk], done, "amazon.nova-lite-v1:0", THEMES, "dynamodb", time.time())
+        self.assertFalse(result["quality"]["reliable"])
+        self.assertEqual(result["quality"]["chunks_failed"], 1)
+
+    @patch("extraction_pipeline.converse")
+    def test_rejected_quotes_are_counted(self, fake):
+        bad = json.loads(self._answer([1]))
+        bad["evidence"].append({"theme_id": "WATER", "page": 1, "statement": "x", "confidence": 0.9,
+                                "quotation": "a sentence that does not appear anywhere in the document"})
+        fake.return_value = (json.dumps(bad), {"stop_reason": "end_turn"})
+        done = {"0": pipeline._extract_one(self.chunk, "amazon.nova-lite-v1:0", "sys", THEME_IDS)}
+        with patch("extraction_pipeline.converse", return_value=("{}", {})):
+            result = assemble_result([self.chunk], {str(self.chunk["chunk_index"]): done["0"]},
+                                     "amazon.nova-lite-v1:0", THEMES, "dynamodb", time.time())
+        q = result["quality"]
+        self.assertEqual((q["proposed"]["evidence"], q["kept"]["evidence"], q["rejected"]["evidence"]), (2, 1, 1))
+        self.assertEqual(q["rejection_rate"]["evidence"], 0.5)
+
+
 class ModelTests(unittest.TestCase):
     def test_us_profiles_use_us_east(self):
         self.assertEqual(get_model("us.anthropic.claude-sonnet-4-6")["region"], "us-east-1")

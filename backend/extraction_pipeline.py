@@ -53,7 +53,11 @@ STATUS_RANK = {"PRESENT": 5, "PARTIAL": 4, "LIMITED": 3, "UNCERTAIN": 2, "NOT_FO
 ENTITY_TYPES = {"person", "officer", "institution", "community", "village", "location",
                 "water_body", "land", "infrastructure", "event", "resource", "policy"}
 MIN_EVIDENCE_CONFIDENCE = float(os.environ.get("MIN_EVIDENCE_CONFIDENCE", "0.6"))
-CHUNK_MAX_TOKENS = int(os.environ.get("CHUNK_MAX_TOKENS", "3500"))
+# Output budget per chunk; the effective limit is min(this, the model's own ceiling).
+# 3,500 cut Claude off on every chunk (its answers are longer), so runs came back empty.
+CHUNK_MAX_TOKENS = int(os.environ.get("CHUNK_MAX_TOKENS", "12000"))
+# A run is marked failed when more than this share of chunks produced no usable answer.
+MAX_FAILED_CHUNK_SHARE = float(os.environ.get("MAX_FAILED_CHUNK_SHARE", "0.5"))
 
 MAX_PARALLEL_CHUNKS = int(os.environ.get("EXTRACTION_MAX_CONCURRENCY", "4"))
 if not 1 <= MAX_PARALLEL_CHUNKS <= 8:
@@ -109,12 +113,71 @@ def _converse(model_id: str, system_text: str, user_text: str, max_tokens: int =
     return converse(model_id, system_text, user_text, max_tokens)[0]
 
 
+def _strip_fences(text: str) -> str:
+    cleaned = (text or "").strip()
+    cleaned = re.sub(r"^<think>.*?</think>", "", cleaned, flags=re.S).strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.split("\n", 1)[-1]
+        if cleaned.rstrip().endswith("```"):
+            cleaned = cleaned.rstrip()[:-3].strip()
+    return cleaned
+
+
+def salvage_json(text: str):
+    """Recover the complete part of a JSON object that was cut off mid-way.
+
+    Walks the text once, remembers the last point where an item inside a top-level
+    list had just closed, and closes every bracket still open at that point. A
+    truncated answer then keeps all the items it finished, instead of being lost.
+    Returns a dict, or None when nothing usable was written."""
+    cleaned = _strip_fences(text)
+    start = cleaned.find("{")
+    if start < 0:
+        return None
+    stack, in_str, esc = [], False, False
+    best = None  # (end index, closing suffix)
+    for i in range(start, len(cleaned)):
+        ch = cleaned[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+        elif ch in "}]":
+            if not stack:
+                break
+            stack.pop()
+            if not stack:
+                best = (i + 1, "")
+                break
+            # an element of a list directly under the top-level object just closed
+            if len(stack) == 2 and stack[1] == "]":
+                best = (i + 1, "".join(reversed(stack)))
+            elif len(stack) == 1:  # a whole top-level list just closed
+                best = (i + 1, "}")
+    if best is None:
+        return None
+    try:
+        obj = json.loads(cleaned[start:best[0]] + best[1])
+    except json.JSONDecodeError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
 def parse_json(text: str, fallback):
     cleaned = (text or "").strip()
     if cleaned.startswith("```"):
         cleaned = cleaned.split("\n", 1)[-1]
         if cleaned.rstrip().endswith("```"):
             cleaned = cleaned.rstrip()[:-3].strip()
+    cleaned = re.sub(r"^<think>.*?</think>", "", cleaned, flags=re.S).strip()
     for start_char, end_char in (("{", "}"), ("[", "]")):
         s, e = cleaned.find(start_char), cleaned.rfind(end_char)
         if s >= 0 and e > s:
@@ -177,7 +240,10 @@ RULES
 - Include only themes that the excerpt actually discusses. Do not list absent themes.
 - confidence is how directly the quotation supports the statement (0.6 = indirect, 0.9 = explicit).
 - Keep original spellings of names and places. Do not infer causes, purposes or outcomes the text does not state.
-- Return [] for any section without findings. Prefer fewer, well-quoted items over many weak ones."""
+- Return [] for any section without findings. Prefer fewer, well-quoted items over many weak ones.
+- Size limits per excerpt (keep the answer complete rather than long): at most 30 evidence, 40 entities,
+  25 relationships, 25 events and 15 governance items. Keep each statement to 1-2 sentences.
+- Output compact JSON only: no Markdown, no commentary, no reasoning before or after the object."""
 
 
 DOC_UNDERSTANDING_SYSTEM = """You are a historical document analyst. From the excerpts (opening pages, outline and samples), return ONLY a JSON object:
@@ -365,16 +431,92 @@ _validate_chunk_result = validate_chunk_result  # backwards-compatible name
 
 # ── Per-chunk extraction with a deadline ─────────────────────────────────────
 
+_SECTIONS = ("evidence", "entities", "relationships", "events", "governance")
+
+
+def _split_text(text: str) -> list[str]:
+    """Split an excerpt in two at the page marker nearest the middle (or the middle line)."""
+    marks = [m.start() for m in re.finditer(r"\[\[PAGE ", text)]
+    mid = len(text) // 2
+    inner = [m for m in marks if 0 < m < len(text)]
+    cut = min(inner, key=lambda m: abs(m - mid)) if inner else text.rfind("\n", 0, mid)
+    if cut <= 0 or cut >= len(text) - 1:
+        cut = mid
+    return [text[:cut], text[cut:]]
+
+
+def _merge_parsed(parts: list[dict]) -> dict:
+    out = {"themes_found": [], **{k: [] for k in _SECTIONS}}
+    for p in parts:
+        for k, v in p.items():
+            if isinstance(v, list):
+                out.setdefault(k, []).extend(v)
+    return out
+
+
+def _ask_chunk(model_id: str, system: str, header: str, text: str, budget: int, depth: int = 0) -> tuple[dict, dict]:
+    """One model answer for an excerpt, made robust:
+    - not JSON at all: ask once more, reminding the model to return only JSON;
+    - cut off (stop reason max_tokens): split the excerpt in two and ask for each half;
+      if a half is still cut off, keep the items that were completed (salvage).
+    Returns (parsed dict, stats)."""
+    raw, usage = converse(model_id, system, f"{header}\n\n{text}", max_tokens=budget)
+    stats = {"calls": 1, "input_tokens": usage.get("input_tokens", 0), "output_tokens": usage.get("output_tokens", 0),
+             "truncated": 0, "salvaged": 0, "split": 0, "retried": 0, "parse_failed": 0}
+    truncated = usage.get("stop_reason") in ("max_tokens", "length")
+
+    if truncated and depth == 0 and len(text) > 3000:
+        stats["truncated"] += 1
+        stats["split"] += 1
+        parts = []
+        for i, half in enumerate(_split_text(text)):
+            p, st = _ask_chunk(model_id, system, f"{header} (part {i + 1} of 2)", half, budget, depth + 1)
+            parts.append(p)
+            for k in ("calls", "input_tokens", "output_tokens", "truncated", "salvaged", "split", "retried", "parse_failed"):
+                stats[k] += st.get(k, 0)
+        return _merge_parsed(parts), stats
+
+    parsed = parse_json(raw, None) if not truncated else None
+    if truncated:
+        stats["truncated"] += 1
+        parsed = salvage_json(raw)
+        if parsed is not None:
+            stats["salvaged"] += 1
+    elif not isinstance(parsed, dict):
+        stats["retried"] += 1
+        raw2, usage2 = converse(model_id, system,
+                                f"{header}\n\n{text}\n\nReturn ONLY the JSON object described above. No other text.",
+                                max_tokens=budget)
+        stats["calls"] += 1
+        stats["input_tokens"] += usage2.get("input_tokens", 0)
+        stats["output_tokens"] += usage2.get("output_tokens", 0)
+        parsed = parse_json(raw2, None) or salvage_json(raw2)
+    if not isinstance(parsed, dict):
+        stats["parse_failed"] += 1
+        _LOG.warning("Unusable answer from %s for %s: %.300s", model_id, header, raw)
+        parsed = {}
+    return parsed, stats
+
+
 def _extract_one(chunk: dict, model_id: str, system: str, theme_ids: set[str]) -> dict:
     started = time.time()
     header = f"Excerpt {chunk.get('chunk_index')} — pages {chunk['page']}-{chunk.get('page_end', chunk['page'])}"
-    raw, usage = converse(model_id, system, f"{header}\n\n{chunk['text']}", max_tokens=CHUNK_MAX_TOKENS)
-    parsed = parse_json(raw, {})
+    budget = min(CHUNK_MAX_TOKENS, get_model(model_id)["max_tokens"])
+    parsed, st = _ask_chunk(model_id, system, header, chunk["text"], budget)
     validated = validate_chunk_result(parsed, chunk, theme_ids)
-    proposed = sum(len(parsed.get(k) or []) for k in ("evidence", "relationships", "events", "governance")) if isinstance(parsed, dict) else 0
-    kept = sum(len(validated[k]) for k in ("evidence", "relationships", "events", "governance"))
-    validated["stats"] = {"seconds": round(time.time() - started, 2), "proposed": proposed, "kept": kept,
-                          "truncated": usage.get("stop_reason") == "max_tokens", **usage}
+    proposed_by = {k: len(parsed.get(k) or []) for k in _SECTIONS}
+    kept_by = {k: len(validated.get(k) or []) for k in _SECTIONS}
+    status = ("failed" if st["parse_failed"] and not any(proposed_by.values())
+              else "recovered" if (st["salvaged"] or st["split"] or st["retried"]) else "ok")
+    validated["stats"] = {
+        "seconds": round(time.time() - started, 2), "status": status,
+        "proposed": sum(proposed_by[k] for k in ("evidence", "relationships", "events", "governance")),
+        "kept": sum(kept_by[k] for k in ("evidence", "relationships", "events", "governance")),
+        "proposed_by": proposed_by, "kept_by": kept_by,
+        "truncated": bool(st["truncated"]), **{k: v for k, v in st.items() if k != "truncated"},
+    }
+    if status == "failed":
+        validated["stats"]["error"] = "model answer could not be read"
     return validated
 
 
@@ -546,7 +688,10 @@ def assemble_result(chunks: list[dict], done: dict, model_id: str, themes: list[
     ordered = [done.get(str(c["chunk_index"])) or {} for c in chunks]
     usage: dict = {}
     chunk_themes, evidence, entities, relationships, events, governance = [], [], [], [], [], []
-    truncated = failed = 0
+    truncated = failed = recovered = 0
+    proposed_by: dict[str, int] = {k: 0 for k in _SECTIONS}
+    kept_by: dict[str, int] = {k: 0 for k in _SECTIONS}
+    calls = 0
     for res in ordered:
         chunk_themes += res.get("themes", [])
         evidence += res.get("evidence", [])
@@ -557,7 +702,12 @@ def assemble_result(chunks: list[dict], done: dict, model_id: str, themes: list[
         stats = res.get("stats") or {}
         _add_usage(usage, stats)
         truncated += 1 if stats.get("truncated") else 0
-        failed += 1 if stats.get("error") else 0
+        failed += 1 if stats.get("error") or stats.get("status") == "failed" else 0
+        recovered += 1 if stats.get("status") == "recovered" else 0
+        calls += int(stats.get("calls", 1) or 1)
+        for k in _SECTIONS:
+            proposed_by[k] += int((stats.get("proposed_by") or {}).get(k, 0) or 0)
+            kept_by[k] += int((stats.get("kept_by") or {}).get(k, 0) or 0)
 
     evidence = sorted(_dedupe_by_quote(evidence, ("theme_id",)), key=lambda e: (e["page"], -e["confidence"]))
     relationships = sorted(_dedupe_by_quote(relationships, ("subject", "object")), key=lambda r: r["page"])
@@ -599,6 +749,18 @@ def assemble_result(chunks: list[dict], done: dict, model_id: str, themes: list[
         "chunking": {"strategy": CHUNKER_VERSION, "chunks": len(chunks),
                      "avg_chars": round(sum(c.get("char_count", len(c["text"])) for c in chunks) / max(1, len(chunks))),
                      "truncated_chunks": truncated, "failed_chunks": failed},
+        # How much of the model's answer survived: used to tell "found nothing" apart
+        # from "answer unusable" and to report rejection rates per model.
+        "quality": {
+            "chunks": len(chunks), "chunks_failed": failed, "chunks_recovered": recovered,
+            "chunks_truncated": truncated, "model_calls": calls,
+            "failed_share": round(failed / max(1, len(chunks)), 3),
+            "proposed": proposed_by, "kept": kept_by,
+            "rejected": {k: max(0, proposed_by[k] - kept_by[k]) for k in _SECTIONS},
+            "rejection_rate": {k: round(1 - kept_by[k] / proposed_by[k], 3) if proposed_by[k] else None
+                               for k in _SECTIONS},
+            "reliable": failed / max(1, len(chunks)) <= MAX_FAILED_CHUNK_SHARE,
+        },
         "theme_source": theme_source,
         "theme_catalogue": [{"theme_id": t["id"], "theme_name": t["name"], "keywords": t.get("keywords", [])} for t in themes],
         "document_understanding": understanding,

@@ -80,6 +80,24 @@ The system prompt lists the themes and asks for one JSON object:
 For table evidence the model copies a row's cell text in order, so it can be
 matched back to the table.
 
+### Cut-off and unreadable answers
+
+Each model gets an output budget of `min(CHUNK_MAX_TOKENS, model limit)`: 10K for Nova
+Lite/Pro, 16K for Nova 2 Lite and Claude, 8K for Ministral. (The earlier 3,500-token budget cut
+Claude off on every chunk, so its runs came back empty while showing "completed".)
+
+- **Cut off** (stop reason `max_tokens`): the excerpt is split in two at the page marker nearest
+  the middle and each half is asked again. If a half is still cut off, the items it finished are
+  kept (`salvage_json`).
+- **Not JSON** (prose, reasoning, fences): asked once more with a reminder to return only JSON.
+- Each chunk is recorded as `ok`, `recovered` or `failed`. If more than half the chunks failed
+  (`MAX_FAILED_CHUNK_SHARE`), the job is marked failed and the run is listed as `unreliable`, so an
+  unusable run is never mistaken for "the model found nothing".
+
+The result's `quality` block records, per section, how many items the model proposed, how many
+survived validation and the rejection rate, plus failed / recovered / truncated chunk counts and
+model calls. These are the numbers to report when comparing models.
+
 ## 5. Validation
 
 `validate_chunk_result` keeps only what the source supports:

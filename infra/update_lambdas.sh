@@ -39,4 +39,4 @@ aws lambda update-function-code --function-name "$RETRIEVAL_FN" --zip-file fileb
   --region "$REGION" --output text --query 'LastModified'
 aws lambda put-function-event-invoke-config --function-name "$PROCESSOR_FN" --maximum-retry-attempts 0 \
   --region "$REGION" --output text --query 'FunctionArn'
-echo "Done. Optional env on $PROCESSOR_FN: MAX_CHUNK_CHARS (14000), EXTRACTION_MAX_CONCURRENCY (4), CHUNK_MAX_TOKENS (3500)."
+echo "Done. Optional env on $PROCESSOR_FN: MAX_CHUNK_CHARS (14000), EXTRACTION_MAX_CONCURRENCY (4), CHUNK_MAX_TOKENS (12000, capped per model)."

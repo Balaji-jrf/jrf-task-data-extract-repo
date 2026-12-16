@@ -295,6 +295,7 @@ def _run_worker(event: dict, context=None) -> None:
         except Exception:
             LOGGER.warning("Page index not cached for %s", document_id)
 
+        quality = result.get("quality") or {}
         counts = {
             "theme_count": len(result["themes"]),
             "themes_found": sum(1 for t in result["themes"] if t["status"] not in ("NOT_FOUND", "UNCERTAIN")),
@@ -314,9 +315,19 @@ def _run_worker(event: dict, context=None) -> None:
             "input_tokens": result["usage"].get("input_tokens", 0),
             "output_tokens": result["usage"].get("output_tokens", 0),
             "total_pages": result["total_pages"], **counts,
+            "run_status": "ok" if quality.get("reliable", True) else "unreliable",
+            "chunks_failed": quality.get("chunks_failed", 0),
+            "chunks_recovered": quality.get("chunks_recovered", 0),
         }))
-        _update_job(job_id, status="completed", stage="done", completed_at=result["completed_at"], s3_key=s3_key,
-                    chunks_done=len(chunks), duration_seconds=result.get("duration_seconds"), **counts)
+        if quality.get("reliable", True):
+            _update_job(job_id, status="completed", stage="done", completed_at=result["completed_at"], s3_key=s3_key,
+                        chunks_done=len(chunks), duration_seconds=result.get("duration_seconds"), **counts)
+        else:
+            # Most of the model's answers could not be read: say so instead of showing an empty "success".
+            detail = (f"{get_model(model_id)['label']} returned unusable answers on {quality['chunks_failed']} of "
+                      f"{quality['chunks']} chunks, so this run is not a fair measure of the model.")
+            _update_job(job_id, status="failed", stage="failed", error=detail, completed_at=result["completed_at"],
+                        s3_key=s3_key, chunks_done=len(chunks), **counts)
         try:
             s3.delete_object(Bucket=S3_BUCKET, Key=state_key)
         except ClientError:

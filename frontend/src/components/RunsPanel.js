@@ -48,7 +48,10 @@ export default function RunsPanel({ runs, loading, jobId, onSelect, onNew }) {
           return (
             <li key={r.job_id}>
               <button type="button" className={`run-card${active ? ' is-active' : ''}`} onClick={() => onSelect(r.job_id)} aria-pressed={active}>
-                <span className="run-model">{modelKey(r)}</span>
+                <span className="run-model">
+                  {modelKey(r)}
+                  {r.run_status === 'unreliable' && <em className="run-flag" title={`Answers unreadable on ${r.chunks_failed} chunks: not a fair measure of this model`}>unreliable</em>}
+                </span>
                 <span className="run-date">{shortDate(r.completed_at)} · {shortTime(r.completed_at)}</span>
                 <span className="run-stats">
                   <span title="Evidence items"><Icon name="quote" size={11} />{r.evidence_count ?? '—'}</span>
