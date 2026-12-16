@@ -54,7 +54,7 @@ export default function HumanReview({ docs, runs, target, onTarget, onSaved }) {
   const [dirty, setDirty] = useState(false);
   const [onlyOpen, setOnlyOpen] = useState(false);
   const [draft, setDraft] = useState({ text: '', page: '' });
-  const [mode, setMode] = useState('review');
+  const [mode, setMode] = useState(target?.jobId ? 'review' : 'reference');
   const [reference, setReference] = useState(null);
   const startedAt = useRef(Date.now());
 
@@ -68,7 +68,8 @@ export default function HumanReview({ docs, runs, target, onTarget, onSaved }) {
 
   // Load this reviewer's saved review for the run.
   useEffect(() => {
-    if (!documentId || !jobId) return undefined;
+    // Only load a run once step 2 is open: opening it counts as seeing AI output.
+    if (!documentId || !jobId || mode !== 'review') return undefined;
     let live = true;
     setServer(s => ({ ...s, loading: true, error: '' }));
     fetchReviews(documentId, jobId)
@@ -85,13 +86,13 @@ export default function HumanReview({ docs, runs, target, onTarget, onSaved }) {
       })
       .catch(e => live && setServer(s => ({ ...s, loading: false, error: e.message })));
     return () => { live = false; };
-  }, [documentId, jobId]);
+  }, [documentId, jobId, mode]);
 
   // The historian's own reference for this document.
   useEffect(() => {
     if (!documentId) return undefined;
     let live = true;
-    fetchReference(documentId).then(d => live && setReference(d.reference || { items: [], pages_done: [] }))
+    fetchReference(documentId).then(d => { if (!live) return; setReference(d.reference || { items: [], pages_done: [] }); if (d.reviewer) setServer(s => ({ ...s, reviewer: d.reviewer })); })
       .catch(() => live && setReference(null));
     return () => { live = false; };
   }, [documentId]);
