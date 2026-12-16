@@ -317,7 +317,7 @@ tr.clickable:hover .row-open { opacity: 1; color: var(--accent); }
 .pdf-page-frame mark.is-search { background: rgba(200, 98, 63, .45); }
 .pdf-search { display: flex; align-items: center; gap: 6px; padding: 5px 10px; border-bottom: 1px solid var(--line); background: var(--surface); flex-shrink: 0; color: var(--ink-3); }
 .pdf-search input { flex: 1; min-width: 80px; height: 28px; padding: 0 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font-size: 12.5px; color: var(--ink); }
-.pdf-search-hits { max-height: 168px; overflow-y: auto; border-bottom: 1px solid var(--line); background: var(--bg); flex-shrink: 0; }
+.pdf-search-hits { max-height: 132px; overflow-y: auto; border-bottom: 1px solid var(--line); background: var(--bg); flex-shrink: 0; }
 .pdf-search-hit { display: flex; gap: 10px; width: 100%; text-align: left; padding: 6px 12px; border: 0; border-bottom: 1px solid var(--line); background: transparent; cursor: pointer; font-size: 12px; line-height: 1.4; color: var(--ink-2); }
 .pdf-search-hit:hover { background: var(--surface); }
 .pdf-search-hit.is-current { background: var(--surface); box-shadow: inset 3px 0 0 var(--accent, #c8623f); }
