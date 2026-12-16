@@ -5,6 +5,10 @@ import 'react-pdf/dist/Page/AnnotationLayer.css';
 import Icon, { IconButton } from './Icon';
 import useSourceUrl from '../lib/useSourceUrl';
 
+// Fetch only the byte ranges of the pages being viewed (needs S3 CORS to expose
+// Accept-Ranges / Content-Range / Content-Length), instead of the whole file first.
+const PDF_OPTIONS = { disableAutoFetch: true, disableStream: true, rangeChunkSize: 256 * 1024 };
+
 // Worker is copied into /public at install time (see package.json "postinstall"),
 // so it is served from the app's own origin with a JS MIME type.
 pdfjs.GlobalWorkerOptions.workerSrc = `${process.env.PUBLIC_URL || ''}/pdf.worker.min.js`;
@@ -145,6 +149,7 @@ export default function PdfViewer({
           <Document
             key={url}
             file={url}
+            options={PDF_OPTIONS}
             onLoadSuccess={({ numPages: n }) => setNumPages(n)}
             onLoadError={e => setLoadError(e.message || 'load failed')}
             loading={<div className="pdf-message"><span className="spinner" /> Loading {fileName || 'PDF'}…</div>}

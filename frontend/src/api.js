@@ -42,7 +42,8 @@ export async function fetchDocuments(tag) {
 }
 
 export async function fetchSourceDocument(document_id) {
-  return _get(`/document/${encodeURIComponent(document_id)}`);
+  // lite: skip the server-side OCR read; only the source file URL is needed here.
+  return _get(`/document/${encodeURIComponent(document_id)}?lite=1`);
 }
 
 // ── Extraction API ────────────────────────────────────────────────────────────
