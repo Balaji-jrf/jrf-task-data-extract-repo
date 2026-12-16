@@ -17,7 +17,7 @@ ROLE_NAME="${ROLE_NAME:-jrf-task-extraction-role}"
 cd "$(dirname "$0")/../backend"
 mkdir -p dist && rm -f dist/processor.zip dist/retrieval.zip
 zip -q dist/processor.zip lambda_extraction_processor.py extraction_chunker.py extraction_models.py \
-  extraction_pipeline.py extraction_themes.py
+  extraction_pipeline.py extraction_themes.py extraction_evaluation.py
 zip -q dist/retrieval.zip lambda_extraction_retrieval.py
 echo "Built backend/dist/processor.zip and backend/dist/retrieval.zip"
 [[ "${1:-}" == "--dry-run" ]] && exit 0

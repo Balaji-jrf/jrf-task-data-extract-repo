@@ -574,3 +574,7 @@ tr.clickable:hover .row-open { opacity: 1; color: var(--accent); }
   .library-table th:nth-child(4), .library-table td:nth-child(4), .library-table th:nth-child(5), .library-table td:nth-child(5) { display: none; }
   .graph-legend { width: 100%; }
 }
+
+.side-link { display: flex; align-items: center; gap: 10px; margin: 2px 0 4px; padding: 7px 10px; border: 0; border-radius: var(--radius-sm); background: none; color: var(--ink-2); font-weight: 600; font-size: 13px; text-align: left; }
+.side-link:hover { background: var(--sunken); color: var(--ink); }
+.side-link.is-active { background: var(--surface); color: var(--ink); box-shadow: var(--shadow-sm), 0 0 0 1px var(--line); }

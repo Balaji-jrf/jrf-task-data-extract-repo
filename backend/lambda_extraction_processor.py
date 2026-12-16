@@ -40,12 +40,14 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 import boto3
+from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
 from extraction_chunker import CHUNKER_VERSION, build_pages, chunk_ocr, normalise_for_match
 from extraction_models import DEFAULT_MODEL_ID, get_model, list_models
 from extraction_pipeline import assemble_result, converse, extract_chunks, parse_json
 from extraction_themes import load_themes
+import extraction_evaluation as ev
 
 LOGGER = logging.getLogger(__name__)
 LOGGER.setLevel(logging.INFO)
@@ -491,10 +493,211 @@ def _chat(question: str, docs: list[dict], model_id: str) -> dict:
 
 # ── Lambda handler ────────────────────────────────────────────────────────────
 
+
+# ── Evaluation ───────────────────────────────────────────────────────────────
+
+from concurrent.futures import ThreadPoolExecutor  # noqa: E402
+
+
+def _all_results(document_id: str | None = None) -> list[dict]:
+    items, kwargs = [], {}
+    while True:
+        if document_id:
+            resp = results_table.query(KeyConditionExpression=Key("document_id").eq(document_id), **kwargs)
+        else:
+            resp = results_table.scan(**kwargs)
+        items.extend(resp.get("Items", []))
+        if "LastEvaluatedKey" not in resp:
+            break
+        kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
+    return sorted(items, key=lambda x: str(x.get("completed_at") or ""), reverse=True)
+
+
+def _plain(v):
+    """DynamoDB Decimals to int/float."""
+    if isinstance(v, Decimal):
+        return int(v) if v == v.to_integral_value() else float(v)
+    if isinstance(v, dict):
+        return {k: _plain(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_plain(x) for x in v]
+    return v
+
+
+def _list_keys(prefix: str) -> list[str]:
+    keys, token = [], None
+    while True:
+        kw = {"Bucket": S3_BUCKET, "Prefix": prefix}
+        if token:
+            kw["ContinuationToken"] = token
+        resp = s3.list_objects_v2(**kw)
+        keys += [o["Key"] for o in resp.get("Contents", [])]
+        token = resp.get("NextContinuationToken")
+        if not token:
+            return keys
+
+
+def _run_metrics_cached(summary: dict) -> dict | None:
+    """Metrics for one run, computed once from its result JSON and cached in S3."""
+    job_id = summary.get("job_id")
+    key = f"{ev.EVAL_PREFIX}/metrics/{job_id}.json"
+    cached = _s3_json(key)
+    if cached and cached.get("version") == ev.METRICS_VERSION:
+        return cached
+    if not summary.get("s3_key"):
+        return None
+    result = _s3_json(summary["s3_key"])
+    if not result:
+        return None
+    metrics = ev.run_metrics(result, summary)
+    sig = ev.run_signature(result)
+    metrics["_signature"] = {k: sorted([list(x) if isinstance(x, tuple) else x for x in v], key=str) for k, v in sig.items()}
+    try:
+        _put_json(key, metrics)
+    except Exception:  # noqa: BLE001
+        LOGGER.warning("Could not cache metrics for %s", job_id)
+    return metrics
+
+
+def _signature_sets(metrics: dict) -> dict:
+    sig = metrics.get("_signature") or {}
+    return {k: {tuple(x) if isinstance(x, list) else x for x in sig.get(k, [])} for k in ("evidence", "entities", "events")}
+
+
+def _human_for(document_id: str, job_id: str, review_keys: list[str] | None = None) -> list[dict]:
+    prefix = f"{ev.EVAL_PREFIX}/reviews/{document_id}/{job_id}/"
+    keys = [k for k in (review_keys if review_keys is not None else _list_keys(prefix)) if k.startswith(prefix)]
+    out = []
+    for k in keys:
+        r = _s3_json(k)
+        if r and r.get("metrics"):
+            out.append({**r["metrics"], "reviewer": r.get("reviewer"), "updated_at": r.get("updated_at")})
+    return out
+
+
+def _evaluation_table(document_id: str | None = None) -> dict:
+    summaries = [_plain(x) for x in _all_results(document_id)]
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        metrics = list(pool.map(_run_metrics_cached, summaries))
+    judge_keys = set(_list_keys(f"{ev.EVAL_PREFIX}/judge/"))
+    review_prefix = f"{ev.EVAL_PREFIX}/reviews/" + (f"{document_id}/" if document_id else "")
+    review_keys = _list_keys(review_prefix)
+
+    runs = []
+    for summary, m in zip(summaries, metrics):
+        if not m:
+            continue
+        job_id, doc_id = summary["job_id"], summary["document_id"]
+        jk = f"{ev.EVAL_PREFIX}/judge/{job_id}.json"
+        judge = _s3_json(jk) if jk in judge_keys else None
+        humans = _human_for(doc_id, job_id, review_keys)
+        runs.append({
+            **{k: v for k, v in m.items() if not k.startswith("_")},
+            "job_id": job_id, "document_id": doc_id, "doc_name": summary.get("doc_name") or m.get("doc_name"),
+            "run_status": summary.get("run_status") or ("ok" if m.get("reliable") else "unreliable"),
+            "blind_label": ev.blind_label(job_id, doc_id),
+            "judge": {k: v for k, v in (judge or {}).items() if k != "items"} or None,
+            "human": ev.combine_human(humans),
+            "reviewers": [h.get("reviewer") for h in humans],
+        })
+
+    # Consistency: repeated runs of one model on one document, same theme set.
+    groups: dict[tuple, list] = {}
+    for m in metrics:
+        if m:
+            groups.setdefault((m.get("document_id"), m.get("model_id"), m.get("theme_source"), m.get("theme_count")), []).append(m)
+    cons = {}
+    for (doc_id, model_id, _src, _n), ms in groups.items():
+        c = ev.consistency([_signature_sets(x) for x in ms])
+        if c:
+            cons[f"{doc_id}|{model_id}"] = c
+    for r in runs:
+        r["consistency"] = cons.get(f"{r['document_id']}|{r['model_id']}")
+    return {"document_id": document_id, "runs": runs, "count": len(runs),
+            "models": [{"model_id": k, "label": v.get("label"), "price_in": v.get("price_in"),
+                        "price_out": v.get("price_out")} for k, v in ev.MODEL_REGISTRY.items()]}
+
+
+def _run_judge(event: dict) -> None:
+    document_id, job_id = event["document_id"], event["job_id"]
+    key = f"{ev.EVAL_PREFIX}/judge/{job_id}.json"
+    try:
+        result = _load_result_from_s3(document_id, job_id)
+        if not result:
+            raise ValueError("result not found")
+        out = ev.judge_run(result, job_id, event.get("judge_model") or None)
+        out["status"] = "done"
+        out["document_id"] = document_id
+        _put_json(key, out)
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.exception("Judge failed for %s", job_id)
+        _put_json(key, {"job_id": job_id, "document_id": document_id, "status": "failed",
+                        "error": str(exc)[:300], "judged_at": ev._now()})
+
+
+def _evaluation_route(method: str, raw_path: str, event: dict):
+    """/api/extraction/evaluation[...] routes. Returns a response, or None when the path is not one of them."""
+    path = raw_path.rstrip("/")
+    if not re.search(r"/api/extraction/evaluation(/|$)", path):
+        return None
+    parts = [p for p in path.split("/api/extraction/evaluation", 1)[1].split("/") if p]
+    try:
+        if method == "GET" and not parts:
+            return _resp(200, _evaluation_table())
+        if method == "GET" and len(parts) == 1:
+            return _resp(200, _evaluation_table(parts[0]))
+        if len(parts) == 3 and parts[2] == "judge":
+            document_id, job_id = parts[0], parts[1]
+            key = f"{ev.EVAL_PREFIX}/judge/{job_id}.json"
+            if method == "GET":
+                return _resp(200, {"judge": _s3_json(key)})
+            if method == "POST":
+                body = _parse_body(event) or {}
+                judge_model = (body.get("judge_model") or "").strip() or None
+                if judge_model:
+                    get_model(judge_model)
+                _put_json(key, {"job_id": job_id, "document_id": document_id, "status": "running", "judged_at": ev._now()})
+                lambda_client.invoke(FunctionName=os.environ["AWS_LAMBDA_FUNCTION_NAME"], InvocationType="Event",
+                                     Payload=json.dumps({"eval_judge": True, "document_id": document_id,
+                                                         "job_id": job_id, "judge_model": judge_model}).encode())
+                return _resp(202, {"judge": {"status": "running", "job_id": job_id}})
+        if len(parts) == 3 and parts[2] == "reviews":
+            document_id, job_id = parts[0], parts[1]
+            prefix = f"{ev.EVAL_PREFIX}/reviews/{document_id}/{job_id}/"
+            if method == "GET":
+                qs = event.get("queryStringParameters") or {}
+                reviewer = ev.clean_reviewer(qs.get("reviewer")) if qs.get("reviewer") else None
+                reviews = [r for r in (_s3_json(k) for k in _list_keys(prefix)) if r]
+                mine = next((r for r in reviews if reviewer and r.get("reviewer") == reviewer), None)
+                return _resp(200, {"reviews": [{k: v for k, v in r.items() if k in ("reviewer", "updated_at", "metrics")}
+                                               for r in reviews], "mine": mine})
+            if method == "POST":
+                body = _parse_body(event) or {}
+                reviewer = ev.clean_reviewer(body.get("reviewer"))
+                result = _load_result_from_s3(document_id, job_id)
+                if not result:
+                    return _resp(404, {"detail": "Run not found"})
+                review = ev.clean_review(body)
+                review.update({"reviewer": reviewer, "document_id": document_id, "job_id": job_id,
+                               "model_id": result.get("model_id"), "updated_at": ev._now()})
+                review["metrics"] = ev.human_metrics(review, result)
+                _put_json(f"{prefix}{reviewer}.json", review)
+                return _resp(200, {"review": review})
+        return _resp(404, {"detail": "Not found"})
+    except ValueError as exc:
+        return _resp(400, {"detail": str(exc)})
+    except Exception:
+        LOGGER.exception("Evaluation request failed: %s %s", method, raw_path)
+        return _resp(500, {"detail": "Evaluation request failed"})
+
+
 def lambda_handler(event, context):
     # Async worker mode
     if event.get("async_worker"):
         _run_worker(event, context)
+        return
+    if event.get("eval_judge"):
+        _run_judge(event)
         return
 
     method   = (event.get("requestContext") or {}).get("http", {}).get("method", "").upper()
@@ -502,6 +705,10 @@ def lambda_handler(event, context):
 
     if method == "OPTIONS":
         return _resp(200, {})
+
+    evaluation = _evaluation_route(method, raw_path, event)
+    if evaluation is not None:
+        return evaluation
 
     # GET /api/extraction/models
     if method == "GET" and raw_path.rstrip("/").endswith("/api/extraction/models"):

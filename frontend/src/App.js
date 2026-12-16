@@ -12,12 +12,14 @@ import ResultsView from './components/views/ResultsView';
 import ReaderView from './components/views/ReaderView';
 import CompareView from './components/views/CompareView';
 import AskView from './components/views/AskView';
+import EvaluationView from './components/views/EvaluationView';
 
 const VIEWS = [
   { id: 'results', label: 'Results', icon: 'layers' },
   { id: 'reader', label: 'Reader', icon: 'book' },
   { id: 'compare', label: 'Compare', icon: 'columns' },
   { id: 'ask', label: 'Ask', icon: 'chat' },
+  { id: 'evaluate', label: 'Evaluate', icon: 'scale' },
 ];
 
 const STORE = 'jrf_extraction_ui';
@@ -39,6 +41,10 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(() => !narrow());
   const [dialog, setDialog] = useState(false);
   const [runsKey, setRunsKey] = useState(0);
+  const [evalHome, setEvalHome] = useState(!!saved.evalHome);
+  const [reviewer, setReviewerState] = useState(() => { try { return localStorage.getItem('jrf_reviewer') || ''; } catch { return ''; } });
+  const setReviewer = name => { setReviewerState(name); try { localStorage.setItem('jrf_reviewer', name); } catch { /* quota */ } };
+  useEffect(() => { if (!reviewer && session?.username) setReviewerState(session.username); }, [session, reviewer]);
 
   const loadDocs = useCallback(() => {
     setDocsState({ loading: true, error: '' });
@@ -59,8 +65,8 @@ export default function App() {
   }, [session, loadDocs]);
 
   useEffect(() => {
-    try { localStorage.setItem(STORE, JSON.stringify({ documentId, jobId, view })); } catch { /* quota */ }
-  }, [documentId, jobId, view]);
+    try { localStorage.setItem(STORE, JSON.stringify({ documentId, jobId, view, evalHome })); } catch { /* quota */ }
+  }, [documentId, jobId, view, evalHome]);
 
   const doc = docs.find(d => d.document_id === documentId);
   const { runs, loading: runsLoading } = useRuns(documentId, runsKey);
@@ -75,18 +81,20 @@ export default function App() {
 
   function openDoc(id) {
     if (narrow()) setSidebarOpen(false);
+    setEvalHome(false);
     if (id === documentId) return;
     setDocumentId(id); setJobId(''); setSource(null); setReaderPage(1); setSection('overview');
     if (view === 'compare') setView('results');
   }
-  function goHome() { setDocumentId(''); setSource(null); }
+  function goHome() { setDocumentId(''); setSource(null); setEvalHome(false); }
+  function openEvaluation() { setDocumentId(''); setSource(null); setEvalHome(true); if (narrow()) setSidebarOpen(false); }
 
   function openSource(sel) {
     setSource(sel);
     if (view !== 'results' && sel) { setView('results'); }
   }
 
-  const showLibrary = !documentId || (!doc && !docsState.loading);
+  const showLibrary = !evalHome && (!documentId || (!doc && !docsState.loading));
 
   return (
     <div className={`app${sidebarOpen ? '' : ' sidebar-closed'}${isEmbedded ? ' is-embedded' : ''}`}>
@@ -98,6 +106,8 @@ export default function App() {
           onOpen={openDoc}
           onHome={goHome}
           onNew={() => setDialog(true)}
+          onEvaluation={openEvaluation}
+          evaluationActive={evalHome}
           onCollapse={() => setSidebarOpen(false)}
           user={session?.username}
           embedded={!!session}
@@ -108,7 +118,13 @@ export default function App() {
       <main className="main">
         <header className="topbar">
           {!sidebarOpen && <IconButton icon="sidebar" label="Open sidebar" onClick={() => setSidebarOpen(true)} />}
-          {showLibrary ? (
+          {evalHome ? (
+            <div className="crumbs">
+              <button type="button" className="crumb-link" onClick={goHome}>Library</button>
+              <Icon name="chevRight" size={13} className="muted" />
+              <strong>Evaluation</strong>
+            </div>
+          ) : showLibrary ? (
             <div className="crumbs"><strong>Library</strong></div>
           ) : (
             <>
@@ -135,11 +151,14 @@ export default function App() {
         </header>
 
         <div className="workspace">
+          {evalHome && (
+            <EvaluationView docs={docs} documentId="" reviewer={reviewer} onReviewer={setReviewer} />
+          )}
           {showLibrary && (
             <LibraryView docs={docs} loading={docsState.loading} error={docsState.error} onOpen={openDoc} onNew={() => setDialog(true)} />
           )}
 
-          {!showLibrary && doc && view === 'results' && (
+          {!showLibrary && !evalHome && doc && view === 'results' && (
             !runsLoading && !runs.length ? (
               <NoRuns doc={doc} onRun={() => setDialog(true)} onRead={() => setView('reader')} />
             ) : (
@@ -154,13 +173,16 @@ export default function App() {
               />
             )
           )}
-          {!showLibrary && doc && view === 'reader' && (
+          {!showLibrary && !evalHome && doc && view === 'reader' && (
             <ReaderView doc={doc} result={result} page={readerPage} onPage={setReaderPage} />
           )}
-          {!showLibrary && doc && view === 'compare' && (
+          {!showLibrary && !evalHome && doc && view === 'compare' && (
             <CompareView key={`${documentId}/${jobId}`} docs={docs} initial={{ documentId, jobId }} />
           )}
-          {!showLibrary && doc && view === 'ask' && (
+          {!showLibrary && !evalHome && doc && view === 'evaluate' && (
+            <EvaluationView docs={docs} documentId={documentId} reviewer={reviewer} onReviewer={setReviewer} />
+          )}
+          {!showLibrary && !evalHome && doc && view === 'ask' && (
             <AskView doc={doc} run={run} result={result} models={models} onCite={openSource} />
           )}
         </div>

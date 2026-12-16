@@ -110,3 +110,28 @@ export function fetchDocumentTags() {
   }
   return tagsPromise;
 }
+
+// ── Evaluation ───────────────────────────────────────────────────────────────
+export async function fetchEvaluation(document_id) {
+  return _get(`/api/extraction/evaluation${document_id ? `/${encodeURIComponent(document_id)}` : ''}`);
+}
+
+export async function startJudge(document_id, job_id, judge_model) {
+  return _post(`/api/extraction/evaluation/${encodeURIComponent(document_id)}/${encodeURIComponent(job_id)}/judge`,
+    judge_model ? { judge_model } : {});
+}
+
+export async function fetchJudge(document_id, job_id) {
+  const data = await _get(`/api/extraction/evaluation/${encodeURIComponent(document_id)}/${encodeURIComponent(job_id)}/judge`);
+  return data.judge || null;
+}
+
+export async function fetchReviews(document_id, job_id, reviewer) {
+  const qs = reviewer ? `?reviewer=${encodeURIComponent(reviewer)}` : '';
+  return _get(`/api/extraction/evaluation/${encodeURIComponent(document_id)}/${encodeURIComponent(job_id)}/reviews${qs}`);
+}
+
+export async function saveReview(document_id, job_id, review) {
+  const data = await _post(`/api/extraction/evaluation/${encodeURIComponent(document_id)}/${encodeURIComponent(job_id)}/reviews`, review);
+  return data.review;
+}
