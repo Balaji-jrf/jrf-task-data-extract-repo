@@ -1,111 +1,136 @@
-# JRF Task – Data Extraction: Architecture & Deployment
+# Knowledge Vault: architecture and deployment
 
-## AWS Resources Created
+All resources are in AWS account `931092012939`, region `ap-southeast-2`.
 
-| Resource | Name | Type |
+## Components
+
+```mermaid
+flowchart LR
+    subgraph Browser
+      M[Main app<br/>breathe-task1.skillrouteai.com] -->|iframe + token handshake| K[Knowledge Vault UI<br/>data-extract.skillrouteai.com]
+    end
+    K --> G[API Gateway jrf-task-ocr-api]
+    M --> G
+    G --> P[jrf-task-extraction-processor]
+    G --> R[jrf-task-extraction-retrieval]
+    G --> MA[Main-app Lambdas<br/>upload, OCR, auth, taxonomy]
+    P --> BR[Amazon Bedrock]
+    P --> DOC[(jrf-task-ocr-DocumentOCR)]
+    P --> TAX[(jrf-task-data-EntityTaxonomy)]
+    P --> JOB[(jrf-task-extraction-Jobs)]
+    P --> RES[(jrf-task-extraction-Results)]
+    P --> S3[(S3 jrf-task-ocr-931092012939-ap-southeast-2)]
+    R --> JOB
+    R --> RES
+    R --> S3
+    MA --> TAX
+    MA --> DOC
+```
+
+| Resource | Name | Notes |
 |---|---|---|
-| Lambda | `jrf-task-extraction-processor` | python3.12, 512MB, 300s |
-| Lambda | `jrf-task-extraction-retrieval` | python3.12, 256MB, 30s |
-| Lambda | `jrf-task-extraction-qa` | python3.12, 256MB, 60s |
-| DynamoDB | `jrf-task-extraction-Jobs` | PAY_PER_REQUEST, TTL=7d |
-| DynamoDB | `jrf-task-extraction-Results` | PAY_PER_REQUEST |
-| IAM Role | `jrf-task-extraction-role` | DynamoDB + S3 + Bedrock + Lambda invoke |
-| API Routes | 8 new routes on `jrf-task-ocr-api` | HTTP API `o0dqnexpsg` |
+| Lambda | `jrf-task-extraction-processor` | Python 3.12, 3008 MB, 900 s (as set by `deploy_infra.sh`). API routes plus the async worker. Async retries set to 0 |
+| Lambda | `jrf-task-extraction-retrieval` | Python 3.12, 256 MB, 30 s. Read-only API |
+| DynamoDB | `jrf-task-extraction-Jobs` | Job status and progress, TTL 7 days |
+| DynamoDB | `jrf-task-extraction-Results` | One row per completed run (pk `document_id`, sk `job_id`) |
+| DynamoDB (shared) | `jrf-task-ocr-DocumentOCR` | Written by the main app; read for OCR S3 keys and metadata |
+| DynamoDB (shared) | `jrf-task-data-EntityTaxonomy` | Themes from the Entity Schema tab, plus `__SETTING__*` rows (document tags) |
+| S3 (shared) | `jrf-task-ocr-931092012939-ap-southeast-2` | OCR under `processed/`, extraction output under `jrf-task/extractions/` |
+| IAM role | `jrf-task-extraction-role` | Policies below |
+| API | `jrf-task-ocr-api` (`o0dqnexpsg`) | HTTP API shared with the main app |
 
-## Reused Resources (unchanged)
+The old `jrf-task-extraction-qa` Lambda and its `/api/extraction/qa` route are no
+longer used; Q&A is served by the processor at `/api/extraction/chat`.
 
-| Resource | Name |
-|---|---|
-| S3 Bucket | `jrf-task-ocr-931092012939-ap-southeast-2` (prefix `jrf-task/extractions/`) |
-| API Gateway | `jrf-task-ocr-api` (`o0dqnexpsg`) |
-| OCR API | `GET /document/{id}` → `ocr_presigned_url` |
-| Auth | `jrf-task-BreatheUsers` + JWT via `breathe_auth` localStorage |
-
-## API Endpoints
+## API
 
 Base URL: `https://o0dqnexpsg.execute-api.ap-southeast-2.amazonaws.com/prod`
 
-| Method | Path | Lambda | Description |
+| Method | Path | Lambda | Purpose |
 |---|---|---|---|
 | GET | `/api/extraction/health` | retrieval | Health check |
-| GET | `/api/extraction/models` | processor | List available Bedrock models |
-| POST | `/api/extraction/process` | processor | Start extraction job (async) |
-| GET | `/api/extraction/jobs/{job_id}` | retrieval | Poll job status |
-| GET | `/api/extraction/results/{document_id}` | retrieval | List all results for a document |
-| GET | `/api/extraction/results/{document_id}/{job_id}` | retrieval | Full result from S3 |
-| GET | `/api/extraction/compare/{document_id}` | retrieval | Side-by-side model comparison |
-| POST | `/api/extraction/qa` | qa | Research Q&A against extracted evidence |
+| GET | `/api/extraction/models` | processor | Allow-listed Bedrock models |
+| GET | `/api/extraction/documents?tag=` | processor | Documents whose OCR is complete |
+| POST | `/api/extraction/process` | processor | Start a run: `{document_id, model_id}` or `{documents:[…], model_id}` |
+| GET | `/api/extraction/jobs/{job_id}` | retrieval | Status, stage, `chunks_done/chunks_total`, error |
+| GET | `/api/extraction/results/{document_id}` | retrieval | Run summaries, newest first |
+| GET | `/api/extraction/results/{document_id}/{job_id}` | retrieval | Full result JSON |
+| GET | `/api/extraction/compare/{document_id}?jobs=a,b` | retrieval | Up to 6 runs side by side, keyed by job |
+| POST | `/api/extraction/chat` | processor | Q&A over 1–4 documents: `{question, model_id, document_id[, job_id]}` or `{documents:[{document_id, job_id?}]}` |
+| GET | `/api/database/taxonomy` | main app | Read by the UI for `settings.document_tags` |
 
-## Bedrock Models (ap-southeast-2)
+API Gateway routes are explicit: a new path returns `404 {"message":"Not Found"}`
+until a route is added. CORS on the API allows the two skillrouteai.com origins.
 
-- `amazon.nova-lite-v1:0` — Amazon Nova Lite
-- `amazon.nova-pro-v1:0` — Amazon Nova Pro
-- `amazon.nova-2-lite-v1:0` — Amazon Nova 2 Lite
-- `anthropic.claude-haiku-4-5-20251001-v1:0` — Claude Haiku 4.5
-- `anthropic.claude-sonnet-4-6` — Claude Sonnet 4.6
-- `mistral.ministral-3-8b-instruct` — Mistral Ministral 3 8B
+## Results table row
 
-Add new models in `backend/extraction_models.py` only — no pipeline changes needed.
+`document_id, job_id, model_id, s3_key, doc_name, doc_tag, started_at, completed_at,
+duration_seconds, chunk_count, chunker, theme_source, input_tokens, output_tokens,
+total_pages, evidence_count, entity_count, relationship_count, event_count,
+governance_count, themes_found, table_evidence_count`.
+Rows written before v2 have no duration or token fields; the UI shows what is there.
 
-## Extraction Pipeline (7 Stages)
-
-1. **Document Understanding** — type, title, author, publication date, historical period
-2. **Theme Identification** — 18 research themes, each with PRESENT/PARTIAL/LIMITED/NOT_FOUND/UNCERTAIN
-3. **Evidence Extraction** — statement + exact verbatim quotation + page + confidence
-4. **Entity Extraction** — people, institutions, locations, water bodies, infrastructure
-5. **Relationship Extraction** — subject → action → object with supporting quotation
-6. **Events & Chronology** — dated historical events, actors, locations
-7. **Governance & Resource Matrix** — resource, institution, rights, financing, maintenance, outcome
-
-## S3 Storage Layout
+## S3 layout
 
 ```
 jrf-task-ocr-931092012939-ap-southeast-2/
-└── jrf-task/
-    └── extractions/
-        └── {document_id}/
-            └── {model_id}/
-                └── {job_id}.json   ← full extraction result
+├── processed/…                                   OCR JSON written by the main app
+└── jrf-task/extractions/
+    ├── {document_id}/{model}/{job_id}.json       full result
+    ├── {document_id}/pages-layout-v2.json        cached page index used by Q&A
+    └── _state/{job_id}.json                      worker checkpoint, deleted on completion
 ```
 
-## Frontend
+## IAM (role `jrf-task-extraction-role`)
 
-```
-jrf-task-dataextraction/frontend/
-├── src/
-│   ├── App.js                  ← shell + 4-tab navigation
-│   ├── App.css                 ← BREATHE design system (Fraunces + DM Mono)
-│   ├── api.js                  ← OCR + extraction API client
-│   └── components/
-│       ├── ExtractTab.js       ← document selection + model selection + run
-│       ├── ResultsTab.js       ← 7-stage results viewer
-│       ├── CompareTab.js       ← theme comparison matrix across models
-│       └── QATab.js            ← research Q&A interface
-└── .env                        ← REACT_APP_API_URL
-```
+From `deploy_infra.sh`: read/write on the Jobs and Results tables, S3 read/write
+under `jrf-task/extractions/*`, `bedrock:InvokeModel` on foundation models and
+inference profiles, `lambda:InvokeFunction` on itself. A fresh `deploy_infra.sh`
+already includes the v2 reads below.
 
-## Local Development
+Added for v2 by `update_lambdas.sh` (inline policy `jrf-task-extraction-v2-reads`):
+`dynamodb:GetItem, Scan` on DocumentOCR and EntityTaxonomy, `s3:GetObject` on
+`processed/*`, `s3:DeleteObject` on `jrf-task/extractions/_state/*`. Without these
+the worker still runs: it falls back to the OCR API for the document and to the
+built-in theme list.
 
-```bash
-cd jrf-task-dataextraction/frontend
-npm install
-npm start          # http://localhost:3000
-```
+## Environment variables (processor)
 
-## Redeploy Backend After Changes
+| Variable | Default | Meaning |
+|---|---|---|
+| `JOBS_TABLE`, `RESULTS_TABLE` | `jrf-task-extraction-Jobs`, `-Results` | Tables |
+| `DOCUMENTS_TABLE` | `jrf-task-ocr-DocumentOCR` | OCR metadata |
+| `TAXONOMY_TABLE` | `jrf-task-data-EntityTaxonomy` | Theme source |
+| `THEME_SOURCE` | `dynamodb` | Set `builtin` to force the 18 built-in themes |
+| `S3_BUCKET` | shared bucket | |
+| `OCR_API_BASE_URL` | the API base URL | Fallback OCR fetch |
+| `MAX_CHUNK_CHARS` | `14000` | Chunk size |
+| `EXTRACTION_MAX_CONCURRENCY` | `4` | Parallel Bedrock calls |
+| `CHUNK_MAX_TOKENS` | `3500` | Output tokens per chunk call |
+| `MIN_EVIDENCE_CONFIDENCE` | `0.6` | Evidence below this is dropped |
+| `WORKER_SAFETY_SECONDS` | `150` | Stop and hand over this long before the Lambda timeout |
+| `WORKER_MAX_SEGMENTS` | `12` | Maximum hand-overs per job |
+| `CHAT_CONTEXT_CHARS` | `42000` | Source text budget per question |
 
-```bash
-cd jrf-task-dataextraction/backend
+## Deploying
 
-# Processor (includes chunker, models, pipeline)
-zip -q processor.zip lambda_extraction_processor.py extraction_chunker.py extraction_models.py extraction_pipeline.py
-aws lambda update-function-code --function-name jrf-task-extraction-processor --zip-file fileb://processor.zip --region ap-southeast-2
+**Backend code** (existing Lambdas): `./infra/update_lambdas.sh`. It builds
+`backend/dist/processor.zip` and `retrieval.zip`, adds the v2 IAM policy, updates
+both functions and sets async retries to 0. Use `--dry-run` to only build the zips.
+Requires AWS CLI credentials with IAM and Lambda permissions.
 
-# Retrieval
-zip -q retrieval.zip lambda_extraction_retrieval.py
-aws lambda update-function-code --function-name jrf-task-extraction-retrieval --zip-file fileb://retrieval.zip --region ap-southeast-2
+**First-time provisioning**: `./infra/deploy_infra.sh` creates the tables, role,
+Lambdas and routes. Review it before running against an account that already has them.
 
-# QA
-zip -q qa.zip lambda_extraction_qa.py extraction_models.py extraction_pipeline.py
-aws lambda update-function-code --function-name jrf-task-extraction-qa --zip-file fileb://qa.zip --region ap-southeast-2
-```
+**Frontend**: Amplify builds `frontend/` from branch `claude/project-thread-cusw5s`
+and serves https://data-extract.skillrouteai.com. Pushing to that branch deploys.
+
+**S3 CORS**: for pdf.js to load source PDFs with highlights, the bucket's CORS
+must allow `https://breathe-task1.skillrouteai.com` and
+`https://data-extract.skillrouteai.com` (GET, HEAD). Without it the viewer falls
+back to the browser's PDF iframe without highlights.
+
+## Models
+
+Defined in `backend/extraction_models.py` (id, label, region or inference profile,
+token limits). Add a model there; no pipeline change is needed.

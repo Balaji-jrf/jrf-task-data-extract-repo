@@ -1,54 +1,198 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import './App.css';
-import ExtractTab from './components/ExtractTab';
-import ResultsTab from './components/ResultsTab';
-import CompareTab from './components/CompareTab';
-import QATab from './components/QATab';
+import { fetchDocuments, fetchExtractionModels } from './api';
+import { isEmbedded, useEmbeddedSession } from './lib/embed';
+import { useResult, useRuns } from './lib/useResult';
+import { docTitle } from './lib/format';
+import Icon, { IconButton } from './components/Icon';
+import Sidebar from './components/Sidebar';
+import NewExtraction from './components/NewExtraction';
+import LibraryView from './components/views/LibraryView';
+import ResultsView from './components/views/ResultsView';
+import ReaderView from './components/views/ReaderView';
+import CompareView from './components/views/CompareView';
+import AskView from './components/views/AskView';
 
-function loadLastViewed() {
-  try { return JSON.parse(localStorage.getItem('jrf_last_result') || 'null'); }
-  catch { return null; }
-}
+const VIEWS = [
+  { id: 'results', label: 'Results', icon: 'layers' },
+  { id: 'reader', label: 'Reader', icon: 'book' },
+  { id: 'compare', label: 'Compare', icon: 'columns' },
+  { id: 'ask', label: 'Ask', icon: 'chat' },
+];
+
+const STORE = 'jrf_extraction_ui';
+function loadState() { try { return JSON.parse(localStorage.getItem(STORE)) || {}; } catch { return {}; } }
 
 export default function App() {
-  const [tab, setTab] = useState('extract');
-  const [lastResult, setLastResult] = useState(loadLastViewed);
+  const saved = loadState();
+  const session = useEmbeddedSession();
+  const [docs, setDocs] = useState([]);
+  const [docsState, setDocsState] = useState({ loading: true, error: '' });
+  const [models, setModels] = useState([]);
+  const [documentId, setDocumentId] = useState(saved.documentId || '');
+  const [jobId, setJobId] = useState(saved.jobId || '');
+  const [view, setView] = useState(saved.view || 'results');
+  const [section, setSection] = useState('overview');
+  const [source, setSource] = useState(null);
+  const [readerPage, setReaderPage] = useState(1);
+  const narrow = () => typeof window !== 'undefined' && window.innerWidth <= 900;
+  const [sidebarOpen, setSidebarOpen] = useState(() => !narrow());
+  const [dialog, setDialog] = useState(false);
+  const [runsKey, setRunsKey] = useState(0);
 
-  function handleResultReady(documentId, jobId) {
-    const v = { documentId, jobId };
-    setLastResult(v);
-    try { localStorage.setItem('jrf_last_result', JSON.stringify(v)); } catch {}
-    setTab('results');
+  const loadDocs = useCallback(() => {
+    setDocsState({ loading: true, error: '' });
+    fetchDocuments()
+      .then(d => { setDocs(d); setDocsState({ loading: false, error: '' }); })
+      .catch(e => setDocsState({ loading: false, error: e.message }));
+  }, []);
+
+  // Wait for the parent's token when embedded; load immediately otherwise.
+  useEffect(() => {
+    if (isEmbedded && !session) {
+      const t = setTimeout(loadDocs, 1500); // fall back if no handshake arrives
+      return () => clearTimeout(t);
+    }
+    loadDocs();
+    fetchExtractionModels().then(setModels).catch(() => {});
+    return undefined;
+  }, [session, loadDocs]);
+
+  useEffect(() => {
+    try { localStorage.setItem(STORE, JSON.stringify({ documentId, jobId, view })); } catch { /* quota */ }
+  }, [documentId, jobId, view]);
+
+  const doc = docs.find(d => d.document_id === documentId);
+  const { runs, loading: runsLoading } = useRuns(documentId, runsKey);
+  const run = runs.find(r => r.job_id === jobId);
+  const { result, loading: resultLoading, error: resultError } = useResult(documentId, run ? jobId : '');
+
+  // Default to the newest run when a document opens.
+  useEffect(() => {
+    if (!documentId || runsLoading) return;
+    if (!runs.some(r => r.job_id === jobId)) setJobId(runs[0]?.job_id || '');
+  }, [documentId, runs, runsLoading, jobId]);
+
+  function openDoc(id) {
+    if (narrow()) setSidebarOpen(false);
+    if (id === documentId) return;
+    setDocumentId(id); setJobId(''); setSource(null); setReaderPage(1); setSection('overview');
+    if (view === 'compare') setView('results');
+  }
+  function goHome() { setDocumentId(''); setSource(null); }
+
+  function openSource(sel) {
+    setSource(sel);
+    if (view !== 'results' && sel) { setView('results'); }
   }
 
-  return (
-    <main className="app-shell">
-      <header className="topbar">
-        <div className="brand-mark">B</div>
-        <div>
-          <p className="eyebrow">BREATHE · WP1</p>
-          <h1>Data Extraction</h1>
-        </div>
-        <nav className="tab-nav">
-          <button className={`tab${tab === 'extract' ? ' active' : ''}`} onClick={() => setTab('extract')}>Extract</button>
-          <button className={`tab${tab === 'results' ? ' active' : ''}`} onClick={() => setTab('results')}>
-            Results {lastResult && <span className="badge">✓</span>}
-          </button>
-          <button className={`tab${tab === 'qa' ? ' active' : ''}`} onClick={() => setTab('qa')}>Research Q&amp;A</button>
-          <button className={`tab${tab === 'compare' ? ' active' : ''}`} onClick={() => setTab('compare')}>Compare Models</button>
-        </nav>
-        <div className="topbar-user">
-          <span className="user-chip">jrf-task · data extraction</span>
-        </div>
-      </header>
+  const showLibrary = !documentId || (!doc && !docsState.loading);
 
-      {tab === 'extract' && <ExtractTab onResultReady={handleResultReady} />}
-      {tab === 'qa' && <QATab />}
-      {tab === 'results' && <ResultsTab initialResult={lastResult} onResultChange={(v) => {
-        setLastResult(v);
-        try { localStorage.setItem('jrf_last_result', JSON.stringify(v)); } catch {}
-      }} />}
-      {tab === 'compare' && <CompareTab />}
-    </main>
+  return (
+    <div className={`app${sidebarOpen ? '' : ' sidebar-closed'}${isEmbedded ? ' is-embedded' : ''}`}>
+      {sidebarOpen && (
+        <Sidebar
+          docs={docs}
+          loading={docsState.loading}
+          activeId={documentId}
+          onOpen={openDoc}
+          onHome={goHome}
+          onNew={() => setDialog(true)}
+          onCollapse={() => setSidebarOpen(false)}
+          user={session?.username}
+          embedded={!!session}
+        />
+      )}
+
+      {sidebarOpen && <div className="sidebar-scrim" onClick={() => setSidebarOpen(false)} aria-hidden="true" />}
+      <main className="main">
+        <header className="topbar">
+          {!sidebarOpen && <IconButton icon="sidebar" label="Open sidebar" onClick={() => setSidebarOpen(true)} />}
+          {showLibrary ? (
+            <div className="crumbs"><strong>Library</strong></div>
+          ) : (
+            <>
+              <div className="crumbs">
+                <button type="button" className="crumb-link" onClick={goHome}>Library</button>
+                <Icon name="chevRight" size={13} className="muted" />
+                <strong title={docTitle(doc)}>{docTitle(doc)}</strong>
+                {doc?.doc_tag && <span className="pill tone-sand">{doc.doc_tag}</span>}
+              </div>
+              <div className="view-switch segmented" role="tablist" aria-label="Workspace view">
+                {VIEWS.map(v => (
+                  <button key={v.id} type="button" role="tab" aria-selected={view === v.id} className={view === v.id ? 'is-active' : ''} onClick={() => setView(v.id)}>
+                    <Icon name={v.icon} size={14} /> {v.label}
+                  </button>
+                ))}
+              </div>
+              <div className="topbar-right">
+                <button type="button" className="btn-primary compact" onClick={() => setDialog(true)}>
+                  <Icon name="play" size={12} /> Run
+                </button>
+              </div>
+            </>
+          )}
+        </header>
+
+        <div className="workspace">
+          {showLibrary && (
+            <LibraryView docs={docs} loading={docsState.loading} error={docsState.error} onOpen={openDoc} onNew={() => setDialog(true)} />
+          )}
+
+          {!showLibrary && doc && view === 'results' && (
+            !runsLoading && !runs.length ? (
+              <NoRuns doc={doc} onRun={() => setDialog(true)} onRead={() => setView('reader')} />
+            ) : (
+              <ResultsView
+                doc={doc}
+                runs={runs} runsLoading={runsLoading} run={run} jobId={jobId}
+                onRun={id => { setJobId(id); setSource(null); }}
+                onNewRun={() => setDialog(true)}
+                result={result} loading={resultLoading} error={resultError}
+                section={section} onSection={setSection}
+                source={source} onSource={setSource}
+              />
+            )
+          )}
+          {!showLibrary && doc && view === 'reader' && (
+            <ReaderView doc={doc} result={result} page={readerPage} onPage={setReaderPage} />
+          )}
+          {!showLibrary && doc && view === 'compare' && (
+            <CompareView key={`${documentId}/${jobId}`} docs={docs} initial={{ documentId, jobId }} />
+          )}
+          {!showLibrary && doc && view === 'ask' && (
+            <AskView doc={doc} run={run} result={result} models={models} onCite={openSource} />
+          )}
+        </div>
+      </main>
+
+      {dialog && (
+        <NewExtraction
+          docs={docs}
+          models={models}
+          preselect={documentId || null}
+          onClose={() => setDialog(false)}
+          onDone={({ documentId: d, jobId: j }) => {
+            setDialog(false); setDocumentId(d); setJobId(j); setRunsKey(k => k + 1); setView('results');
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function NoRuns({ doc, onRun, onRead }) {
+  return (
+    <div className="center-state">
+      <div className="empty">
+        <div className="empty-mark"><Icon name="sparkle" size={20} /></div>
+        <strong>No extraction yet for this document</strong>
+        <p>{docTitle(doc)} has been digitised ({doc.total_pages} pages). Run an extraction to pull out themes, evidence and events.</p>
+        <div className="chip-row center">
+          <button type="button" className="btn-primary" onClick={onRun}><Icon name="play" size={12} /> Run extraction</button>
+          <button type="button" className="btn-quiet" onClick={onRead}><Icon name="book" size={14} /> Read the document</button>
+        </div>
+      </div>
+    </div>
   );
 }

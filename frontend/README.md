@@ -1,70 +1,84 @@
-# Getting Started with Create React App
+# Knowledge Vault frontend
 
-This project was bootstrapped with [Create React App](https://github.com/facebook/create-react-app).
+React 19 (Create React App 5) with react-pdf 9 for source pages. No UI framework:
+one stylesheet (`src/App.css`) with design tokens at the top and responsive rules
+at the bottom (1200 px, 900 px, 560 px).
 
-## Available Scripts
+## Run and test
 
-In the project directory, you can run:
+```bash
+npm ci
+npm start                 # http://localhost:3000; use PORT=3001 beside the main app
+CI=true npm test          # jest + Testing Library
+npm run build             # production build in build/
+```
 
-### `npm start`
+`REACT_APP_API_URL` overrides the API base URL (default: the shared
+`jrf-task-ocr-api` in ap-southeast-2). Deployed by Amplify from branch
+`claude/project-thread-cusw5s` to https://data-extract.skillrouteai.com.
 
-Runs the app in the development mode.\
-Open [http://localhost:3000](http://localhost:3000) to view it in your browser.
+## Embedding
 
-The page will reload when you make changes.\
-You may also see any lint errors in the console.
+When the main app shows this site in its Knowledge Vault tab, `lib/embed.js`
+performs the handshake: the iframe posts `BREATHE_EXTRACTION_READY`, the parent
+answers with `BREATHE_EXTRACTION_AUTH` (token and user), and `api.js` sends that
+token as `Authorization: Bearer …`. Standalone, the token is read from
+`localStorage.breathe_auth`.
 
-### `npm test`
+## Structure
 
-Launches the test runner in the interactive watch mode.\
-See the section about [running tests](https://facebook.github.io/create-react-app/docs/running-tests) for more information.
+```
+src/
+  App.js                    Shell: sidebar, top bar (breadcrumb, view switch, Run), views
+  api.js                    API client; fetchDocumentTags() reads the shared tag list
+  App.css                   All styles
+  lib/
+    format.js               Titles, model names, dates, durations, status tones, page density
+    useResult.js            Cached hooks: useRuns(documentId), useResult(documentId, jobId)
+    embed.js                Parent-frame handshake
+    useSourceUrl.js         Presigned source PDF URL for a document
+  components/
+    Sidebar.js              Documents grouped by tag, search, New extraction
+    NewExtraction.js        Pick documents and a model, start runs, live progress (stage, chunks)
+    RunsPanel.js            Every run of the open document, model filter chips
+    sections.js             Overview, Themes, Evidence, Entities, Relationships, Timeline,
+                            Governance, plus PageChip, StatusPill, TableBlock
+    RelationGraph.js        Interactive relationship network
+    Panel.js                Dock / pop-out / full-view container (used for the PDF)
+    PdfViewer.js            react-pdf viewer with zoom, page strip and quote highlight
+    Icon.js                 Inline stroke icon set
+    views/
+      LibraryView.js        All documents, tag filter (shared tags + custom + Untagged)
+      ResultsView.js        Section rail + runs, section content, PDF panel
+      ReaderView.js         PDF with everything cited on the current page
+      CompareView.js        Two runs or two documents side by side, theme alignment strip
+      AskView.js            Q&A with inline [S#] citations and verified quotations
+```
 
-### `npm run build`
+## Behaviour notes
 
-Builds the app for production to the `build` folder.\
-It correctly bundles React in production mode and optimizes the build for the best performance.
-
-The build is minified and the filenames include the hashes.\
-Your app is ready to be deployed!
-
-See the section about [deployment](https://facebook.github.io/create-react-app/docs/deployment) for more information.
-
-### `npm run eject`
-
-**Note: this is a one-way operation. Once you `eject`, you can't go back!**
-
-If you aren't satisfied with the build tool and configuration choices, you can `eject` at any time. This command will remove the single build dependency from your project.
-
-Instead, it will copy all the configuration files and the transitive dependencies (webpack, Babel, ESLint, etc) right into your project so you have full control over them. All of the commands except `eject` will still work, but they will point to the copied scripts so you can tweak them. At this point you're on your own.
-
-You don't have to ever use `eject`. The curated feature set is suitable for small and middle deployments, and you shouldn't feel obligated to use this feature. However we understand that this tool wouldn't be useful if you couldn't customize it when you are ready for it.
-
-## Learn More
-
-You can learn more in the [Create React App documentation](https://facebook.github.io/create-react-app/docs/getting-started).
-
-To learn React, check out the [React documentation](https://reactjs.org/).
-
-### Code Splitting
-
-This section has moved here: [https://facebook.github.io/create-react-app/docs/code-splitting](https://facebook.github.io/create-react-app/docs/code-splitting)
-
-### Analyzing the Bundle Size
-
-This section has moved here: [https://facebook.github.io/create-react-app/docs/analyzing-the-bundle-size](https://facebook.github.io/create-react-app/docs/analyzing-the-bundle-size)
-
-### Making a Progressive Web App
-
-This section has moved here: [https://facebook.github.io/create-react-app/docs/making-a-progressive-web-app](https://facebook.github.io/create-react-app/docs/making-a-progressive-web-app)
-
-### Advanced Configuration
-
-This section has moved here: [https://facebook.github.io/create-react-app/docs/advanced-configuration](https://facebook.github.io/create-react-app/docs/advanced-configuration)
-
-### Deployment
-
-This section has moved here: [https://facebook.github.io/create-react-app/docs/deployment](https://facebook.github.io/create-react-app/docs/deployment)
-
-### `npm run build` fails to minify
-
-This section has moved here: [https://facebook.github.io/create-react-app/docs/troubleshooting#npm-run-build-fails-to-minify](https://facebook.github.io/create-react-app/docs/troubleshooting#npm-run-build-fails-to-minify)
+- **Runs**: listed under the section rail, newest first, with model, date and
+  time, evidence count, themes found, run time and tokens when the backend
+  recorded them. Chips filter by model. The selected run drives every section.
+- **Document tags**: the list comes from `GET /api/database/taxonomy`
+  (`settings.document_tags`, edited in the main app's Entity Schema tab). Tags on
+  documents that are not in the list show as custom (dashed chip); documents with
+  no tag (or the legacy value "Untagged") show under Untagged.
+- **Relationship network** (`RelationGraph.js`): nodes are subjects and objects of
+  relationships, coloured by entity type (People, Institutions, Places &
+  communities, Water, Land & infrastructure, Other) and sized by number of links.
+  A small force layout runs once and is fitted to the canvas; up to 70 of the most
+  connected entities are drawn. Drag nodes, drag the background to pan, scroll or
+  use the buttons to zoom. Clicking a node opens a side panel with its
+  description, pages, linked themes (by shared pages), relationships with
+  quotations and events. The theme selector keeps only relationships cited on that
+  theme's pages. The expand button opens the map as a full-screen pop-up (Esc closes).
+- **Evidence and tables**: evidence from a table shows its table id; clicking it
+  shows the stored rows inline. Themes list the tables they cite.
+- **Governance**: grouped by resource, actor and arrangement per row, optional
+  quotations.
+- **Ask**: works with or without a run. Citation numbers in the answer open the
+  cited page; each source shows its page, printed page and whether the quotation
+  was verified. Answers from the older backend (evidence ids only) still render.
+- **Small screens**: the document sidebar becomes an overlay with a scrim; the
+  section rail and runs become a drawer opened from the section title button.

@@ -3,7 +3,12 @@ const API_URL =
   process.env.REACT_APP_API_URL ||
   'https://o0dqnexpsg.execute-api.ap-southeast-2.amazonaws.com/prod';
 
+// Token handed over by the parent BREATHE shell when embedded as a tab.
+let embeddedToken = null;
+export function setEmbeddedToken(token) { embeddedToken = token || null; }
+
 function _authHeader() {
+  if (embeddedToken) return { Authorization: `Bearer ${embeddedToken}` };
   try {
     const stored = JSON.parse(localStorage.getItem('breathe_auth'));
     if (stored?.token) return { Authorization: `Bearer ${stored.token}` };
@@ -37,7 +42,8 @@ export async function fetchDocuments(tag) {
 }
 
 export async function fetchSourceDocument(document_id) {
-  return _get(`/document/${encodeURIComponent(document_id)}`);
+  // lite: skip the server-side OCR read; only the source file URL is needed here.
+  return _get(`/document/${encodeURIComponent(document_id)}?lite=1`);
 }
 
 // ── Extraction API ────────────────────────────────────────────────────────────
@@ -54,12 +60,13 @@ export async function fetchJobStatus(job_id) {
   return _get(`/api/extraction/jobs/${job_id}`);
 }
 
-export async function pollJobUntilDone(job_id, onStatus, intervalMs = 6000, maxAttempts = 160) {
+// Long documents run in several worker segments, so allow up to an hour.
+export async function pollJobUntilDone(job_id, onStatus, intervalMs = 6000, maxAttempts = 600) {
   const startedAt = Date.now();
   for (let i = 0; i < maxAttempts; i++) {
     await new Promise(r => setTimeout(r, intervalMs));
     const job = await fetchJobStatus(job_id);
-    onStatus?.(job.status, Math.round((Date.now() - startedAt) / 1000));
+    onStatus?.(job.status, Math.round((Date.now() - startedAt) / 1000), job);
     if (job.status === 'completed' || job.status === 'failed') return job;
   }
   const minutes = Math.ceil((intervalMs * maxAttempts) / 60000);
@@ -87,4 +94,19 @@ export async function chatWithDocument(document_id, question, model_id, job_id) 
 
 export async function chatWithDocuments(documents, question, model_id) {
   return _post('/api/extraction/chat', { documents, question, model_id });
+}
+
+// ── Shared document tags (stored by the main app in the taxonomy table) ─────
+export const DEFAULT_DOCUMENT_TAGS = ['Historical Document', 'Policy Document', 'Archival Record'];
+let tagsPromise = null;
+export function fetchDocumentTags() {
+  if (!tagsPromise) {
+    tagsPromise = _get('/api/database/taxonomy')
+      .then(d => {
+        const tags = d?.settings?.document_tags;
+        return Array.isArray(tags) && tags.length ? tags : DEFAULT_DOCUMENT_TAGS;
+      })
+      .catch(() => { tagsPromise = null; return DEFAULT_DOCUMENT_TAGS; });
+  }
+  return tagsPromise;
 }

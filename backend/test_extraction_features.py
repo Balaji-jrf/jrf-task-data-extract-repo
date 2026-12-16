@@ -1,228 +1,299 @@
-"""Focused tests for Bedrock profile requests and multi-document research chat."""
+"""Tests for chunking, grounded validation, resumable jobs, research Q&A and retrieval."""
 from __future__ import annotations
 
 import json
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import extraction_pipeline as pipeline
+from extraction_chunker import build_pages, chunk_ocr
 from extraction_models import get_model
-from extraction_chunker import chunk_ocr
 from extraction_pipeline import (
-    MAX_PARALLEL_CHUNKS,
-    _converse,
-    _validate_chunk_result,
-    run_extraction_pipeline,
+    MAX_PARALLEL_CHUNKS, _aggregate_themes, assemble_result, converse, extract_chunks, validate_chunk_result,
 )
-from lambda_extraction_processor import _chat_against_results, lambda_handler
+from extraction_themes import themes_from_rows
+import lambda_extraction_processor as processor
+from lambda_extraction_processor import _bm25_rank, _chat, lambda_handler
 from lambda_extraction_retrieval import lambda_handler as retrieval_handler
+import lambda_extraction_retrieval as retrieval
+
+THEMES = [{"id": "WATER", "name": "Irrigation & Water", "keywords": ["tank", "canal"]},
+          {"id": "REVENUE", "name": "Revenue", "keywords": ["revenue", "lakhs"]}]
+THEME_IDS = {t["id"] for t in THEMES}
+
+OCR = {
+    "total_pages": 3,
+    "elements": [
+        {"page": 1, "text": "THE MYSORE REPORT", "bbox": [0.3, 0.05, 0.7, 0.08]},
+        {"page": 2, "text": "Gross Revenue 272.92", "bbox": [0.2, 0.62, 0.6, 0.64]},
+    ],
+    "layout": [
+        {"type": "header", "page": 2, "text": "ADMINISTRATION REPORT", "bbox": [0.3, 0.01, 0.7, 0.03]},
+        {"type": "header", "page": 3, "text": "ADMINISTRATION REPORT", "bbox": [0.3, 0.01, 0.7, 0.03]},
+        {"type": "title", "page": 1, "text": "THE MYSORE REPORT", "bbox": [0.3, 0.05, 0.7, 0.08]},
+        {"type": "text", "page": 1, "text": "In 1892 the district officer authorized repairs to the Kere tank near Bidar town.", "bbox": [0.1, 0.2, 0.9, 0.3]},
+        {"type": "section_header", "page": 2, "text": "Finance", "bbox": [0.1, 0.1, 0.5, 0.12]},
+        {"type": "text", "page": 2, "text": "The revenue for the year stood as follows in the table below.", "bbox": [0.1, 0.2, 0.9, 0.3]},
+        {"type": "table", "page": 2, "text": "", "bbox": [0.1, 0.6, 0.9, 0.8]},
+        {"type": "page_number", "page": 2, "text": "14", "bbox": [0.5, 0.95, 0.52, 0.97]},
+        {"type": "text", "page": 3, "text": "Canal maintenance was financed by the local fund board every year since 1901.", "bbox": [0.1, 0.4, 0.9, 0.5]},
+    ],
+    "tables": [{"page": 2, "bbox": [0.1, 0.6, 0.9, 0.8], "rows": [["Item", "Lakhs"], ["Gross Revenue", "272.92"], ["Net revenue", "237.18"]]}],
+    "figures": [{"page": 3, "bbox": [0.2, 0.6, 0.6, 0.9], "image_s3_key": "processed/d/fig.png"}],
+}
 
 
-class BedrockProfileTests(unittest.TestCase):
-    def test_us_claude_profiles_use_the_us_east_runtime(self):
-        self.assertEqual(
-            get_model("us.anthropic.claude-sonnet-4-6")["region"],
-            "us-east-1",
-        )
-        self.assertEqual(
-            get_model("us.anthropic.claude-haiku-4-5-20251001-v1:0")["region"],
-            "us-east-1",
-        )
+class ChunkerTests(unittest.TestCase):
+    def test_pages_are_marked_tables_rendered_once_and_furniture_dropped(self):
+        chunks = list(chunk_ocr(OCR, "doc-1"))
+        self.assertEqual(len(chunks), 1)
+        text = chunks[0]["text"]
+        self.assertIn("[[PAGE 1]]", text)
+        self.assertIn("[[PAGE 2 | printed p. 14]]", text)
+        self.assertIn("[TABLE T2.1 | page 2]", text)
+        self.assertIn("| Gross Revenue | 272.92 |", text)
+        self.assertNotIn("Gross Revenue 272.92", text)  # OCR line inside the table is not repeated
+        self.assertNotIn("ADMINISTRATION REPORT", text)  # running head
+        self.assertIn("## Finance", text)
+        self.assertIn("[FIGURE F3.1 | page 3]", text)
+        self.assertEqual(chunks[0]["table_ids"], ["T2.1"])
+        self.assertEqual(chunks[0]["pages"], [1, 2, 3])
 
+    def test_pages_pack_into_chunks_and_big_pages_split(self):
+        ocr = {"layout": [{"type": "text", "page": p, "text": " ".join(["word"] * 400), "bbox": [0, 0.1, 1, 0.2]} for p in range(1, 7)]}
+        ocr["layout"].append({"type": "text", "page": 7, "text": " ".join(["long"] * 3000), "bbox": [0, 0.1, 1, 0.2]})
+        chunks = list(chunk_ocr(ocr, "d", max_chars=5000))
+        self.assertTrue(all(c["char_count"] <= 5000 for c in chunks))
+        self.assertEqual(chunks[0]["pages"], [1, 2])  # whole pages packed together
+        page7 = [c for c in chunks if c["page"] == 7]
+        self.assertGreater(len(page7), 1)
+        self.assertIn("[[PAGE 7 | part 2]]", page7[1]["text"])
+
+    def test_pages_without_layout_fall_back_to_lines(self):
+        chunks = list(chunk_ocr({"elements": [{"page": 1, "text": "Only lines here"}]}, "d"))
+        self.assertIn("Only lines here", chunks[0]["text"])
+
+    def test_build_pages_for_question_answering(self):
+        pages = build_pages(OCR)
+        self.assertEqual([p["page"] for p in pages], [1, 2, 3])
+        self.assertEqual(pages[1]["printed"], "14")
+        self.assertEqual(pages[1]["tables"][0]["ref"], "T2.1")
+
+
+class ValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.chunk = list(chunk_ocr(OCR, "doc-1"))[0]
+
+    def test_quotes_are_checked_on_the_page_and_pages_corrected(self):
+        out = validate_chunk_result({"evidence": [
+            {"theme_id": "WATER", "page": 3, "statement": "Tank repairs were authorised.", "confidence": 0.9,
+             "quotation": "the district officer authorized repairs to the Kere tank"},
+            {"theme_id": "WATER", "page": 1, "statement": "Made up.", "confidence": 0.9,
+             "quotation": "the collector built twelve new canals in the valley"},
+            {"theme_id": "OTHER", "page": 1, "statement": "Unknown theme.", "confidence": 0.9,
+             "quotation": "the district officer authorized repairs to the Kere tank"},
+        ]}, self.chunk, THEME_IDS)
+        self.assertEqual(len(out["evidence"]), 1)
+        self.assertEqual(out["evidence"][0]["page"], 1)  # corrected from 3
+        self.assertEqual(out["evidence"][0]["bbox"], [0.1, 0.2, 0.9, 0.3])
+
+    def test_table_evidence_is_linked_to_its_table(self):
+        out = validate_chunk_result({"evidence": [
+            {"theme_id": "REVENUE", "page": 2, "source": "table", "table_id": "T2.1", "statement": "Gross revenue was 272.92 lakhs.",
+             "confidence": 0.95, "quotation": "Gross Revenue | 272.92"},
+        ]}, self.chunk, THEME_IDS)
+        self.assertEqual(out["evidence"][0]["source_type"], "table")
+        self.assertEqual(out["evidence"][0]["table_id"], "T2.1")
+        self.assertEqual(out["evidence"][0]["bbox"], [0.1, 0.6, 0.9, 0.8])
+
+    def test_event_text_is_the_verified_quote_and_entities_must_appear(self):
+        quote = "In 1892 the district officer authorized repairs to the Kere tank"
+        out = validate_chunk_result({
+            "events": [{"date": "1892", "actors": ["district officer"], "page": 1, "quotation": quote}],
+            "entities": [{"type": "location", "name": "Bidar", "page": 1}, {"type": "person", "name": "Mr. Nobody"}],
+            "governance": [{"resource": "canals", "actor": "local fund board", "page": 3,
+                            "quotation": "Canal maintenance was financed by the local fund board"},
+                           {"resource": "wells", "actor": "?", "page": 3}],
+        }, self.chunk, THEME_IDS)
+        self.assertEqual(out["events"][0]["description"], quote)
+        self.assertEqual([e["name"] for e in out["entities"]], ["Bidar"])
+        self.assertEqual(len(out["governance"]), 1)
+        self.assertEqual(out["governance"][0]["page"], 3)
+
+
+class ThemeTests(unittest.TestCase):
+    def test_themes_come_from_active_taxonomy_rows(self):
+        themes = themes_from_rows([
+            {"entity_key": "water", "display_name": "Water", "is_active": True, "keywords": ["tank"]},
+            {"entity_key": "OFF", "display_name": "Off", "is_active": False},
+            {"entity_key": "__SETTING__document_tags", "value": ["x"], "is_active": True},
+        ])
+        self.assertEqual([t["id"] for t in themes], ["WATER"])
+
+    def test_status_is_grounded_in_evidence(self):
+        claims = [{"theme_id": "WATER", "status": "PRESENT", "summary": "s", "page": 1},
+                  {"theme_id": "REVENUE", "status": "PRESENT", "summary": "s", "page": 1}]
+        ev = [{"theme_id": "WATER", "page": p, "table_id": None} for p in (1, 2, 3)]
+        out = {t["theme_id"]: t for t in _aggregate_themes(THEMES, claims, ev)}
+        self.assertEqual(out["WATER"]["status"], "PRESENT")
+        self.assertEqual(out["REVENUE"]["status"], "UNCERTAIN")  # claimed but no verified quote
+
+
+class ExtractionRunTests(unittest.TestCase):
     @patch("extraction_pipeline._bedrock")
-    def test_converse_does_not_send_mutually_exclusive_sampling_options(self, bedrock):
-        client = bedrock.return_value
-        client.converse.return_value = {
-            "output": {"message": {"content": [{"text": "ok"}]}}
+    def test_converse_returns_text_and_usage(self, bedrock):
+        bedrock.return_value.converse.return_value = {
+            "output": {"message": {"content": [{"text": "ok"}]}}, "usage": {"inputTokens": 10, "outputTokens": 3},
         }
-
-        self.assertEqual(
-            _converse("us.anthropic.claude-sonnet-4-6", "system", "prompt"),
-            "ok",
-        )
-        inference_config = client.converse.call_args.kwargs["inferenceConfig"]
-        self.assertIn("temperature", inference_config)
-        self.assertNotIn("topP", inference_config)
-
-    def test_event_display_text_is_the_verified_source_quote(self):
-        quotation = "In 1892, the district officer authorized repairs to the Kere tank."
-        result = _validate_chunk_result({
-            "events": [{
-                "description": "This established administrative oversight of water infrastructure.",
-                "date": "1892",
-                "actors": ["district officer"],
-                "location": "Kere",
-                "quotation": quotation,
-            }],
-        }, {"page": 1, "text": quotation})
-
-        self.assertEqual(result["events"][0]["description"], quotation)
-
-
-class MultiDocumentChatTests(unittest.TestCase):
-    @patch("lambda_extraction_processor._converse")
-    def test_chat_qualifies_and_validates_citations_by_source_document(self, converse):
-        converse.return_value = json.dumps({
-            "answer": "The records describe irrigation repairs.",
-            "key_facts": [],
-            "citations": [
-                {"document_id": "doc-1", "evidence_id": "E0001", "page": 2},
-                {"document_id": "doc-2", "evidence_id": "E9999", "page": 9},
-            ],
-            "entities_mentioned": [],
-            "confidence": "high",
-        })
-        results = [
-            {
-                "document_id": "doc-1",
-                "doc_name": "Report one",
-                "evidence": [{
-                    "evidence_id": "E0001",
-                    "page": 2,
-                    "theme_id": "T10",
-                    "statement": "The district repaired the irrigation tank.",
-                    "quotation": "The district repaired the irrigation tank.",
-                }],
-            },
-            {
-                "document_id": "doc-2",
-                "doc_name": "Report two",
-                "evidence": [{
-                    "evidence_id": "E0001",
-                    "page": 3,
-                    "theme_id": "T05",
-                    "statement": "The community requested water access.",
-                    "quotation": "The community requested water access.",
-                }],
-            },
-        ]
-
-        answer = _chat_against_results("How were irrigation tanks repaired?", results, "amazon.nova-lite-v1:0")
-
-        self.assertEqual(
-            answer["citations"],
-            [{
-                "document_id": "doc-1",
-                "document_name": "Report one",
-                "evidence_id": "E0001",
-                "page": 2,
-                "quotation": "The district repaired the irrigation tank.",
-                "theme_id": "T10",
-            }],
-        )
-        prompt = converse.call_args.args[2]
-        self.assertIn("doc-1:E0001", prompt)
-        self.assertIn("doc-2:E0001", prompt)
-
-    def test_rejects_more_than_four_documents_before_loading_results(self):
-        response = lambda_handler({
-            "requestContext": {"http": {"method": "POST"}},
-            "rawPath": "/api/extraction/chat",
-            "body": json.dumps({
-                "question": "Compare the documents",
-                "documents": [{"document_id": f"doc-{index}"} for index in range(5)],
-            }),
-        }, None)
-
-        self.assertEqual(response["statusCode"], 400)
-        self.assertIn("at most 4", json.loads(response["body"])["detail"])
-
-
-class LargeDocumentPipelineTests(unittest.TestCase):
-    def test_default_chunk_limit_splits_large_page_text(self):
-        source_text = " ".join(["word"] * 2500)
-        chunks = list(chunk_ocr({
-            "elements": [{"page": 1, "text": source_text}],
-        }, "doc-1"))
-
-        self.assertGreater(len(chunks), 1)
-        self.assertTrue(all(len(chunk["text"]) <= 10000 for chunk in chunks))
-        self.assertEqual(" ".join(chunk["text"] for chunk in chunks), source_text)
+        text, usage = converse("us.anthropic.claude-sonnet-4-6", "system", "prompt")
+        self.assertEqual(text, "ok")
+        self.assertEqual(usage["input_tokens"], 10)
+        self.assertNotIn("topP", bedrock.return_value.converse.call_args.kwargs["inferenceConfig"])
 
     @patch("extraction_pipeline._bedrock")
-    @patch("extraction_pipeline._document_understanding", return_value={})
-    @patch("extraction_pipeline._extract_chunk")
-    def test_chunks_run_concurrently_and_results_keep_source_order(
-        self, extract_chunk, _document_understanding, _bedrock,
-    ):
-        active = 0
-        max_active = 0
+    @patch("extraction_pipeline.converse")
+    def test_chunks_run_concurrently_and_can_stop_and_resume(self, fake_converse, _bedrock):
+        active = max_active = calls = 0
         lock = threading.Lock()
 
-        def fake_extract(chunk, _model_id):
-            nonlocal active, max_active
+        def fake(_model, _system, user, max_tokens=0):
+            nonlocal active, max_active, calls
             with lock:
                 active += 1
+                calls += 1
                 max_active = max(max_active, active)
             time.sleep(0.03)
             with lock:
                 active -= 1
-            return {
-                "evidence": [{
-                    "theme_id": "T01",
-                    "statement": f"Finding from page {chunk['page']}.",
-                    "quotation": chunk["text"],
-                    "confidence": 0.9,
-                }],
-            }
+            page = int(user.split("[[PAGE ")[1].split("]]")[0])
+            return json.dumps({"evidence": [{"theme_id": "WATER", "page": page, "statement": "x", "confidence": 0.9,
+                                             "quotation": f"verbatim source phrase number {page} about tanks"}]}), {"input_tokens": 5}
 
-        extract_chunk.side_effect = fake_extract
-        chunks = [
-            {"page": page, "text": f"Verbatim source phrase {page}."}
-            for page in range(1, 5)
-        ]
+        fake_converse.side_effect = fake
+        ocr = {"layout": [{"type": "text", "page": p, "text": f"Verbatim source phrase number {p} about tanks. " + "filler " * 300,
+                           "bbox": [0, 0.1, 1, 0.2]} for p in range(1, 9)]}
+        chunks = list(chunk_ocr(ocr, "d", max_chars=2500))
+        self.assertEqual(len(chunks), 8)
 
-        result = run_extraction_pipeline(chunks, "amazon.nova-lite-v1:0")
-
+        stop_after = {"n": 0}
+        done = extract_chunks(chunks, "amazon.nova-lite-v1:0", THEMES, {},
+                              should_stop=lambda: stop_after.__setitem__("n", stop_after["n"] + 1) or stop_after["n"] > 3)
+        self.assertLess(len(done), 8)
+        done = extract_chunks(chunks, "amazon.nova-lite-v1:0", THEMES, done)
+        self.assertEqual(len(done), 8)
         self.assertGreater(max_active, 1)
         self.assertLessEqual(max_active, MAX_PARALLEL_CHUNKS)
-        self.assertEqual([item["page"] for item in result["evidence"]], [1, 2, 3, 4])
+
+        with patch("extraction_pipeline.converse", return_value=("{}", {})):
+            result = assemble_result(chunks, done, "amazon.nova-lite-v1:0", THEMES, "dynamodb", time.time())
+        self.assertEqual([e["page"] for e in result["evidence"]], list(range(1, 9)))
+        self.assertEqual(result["themes"][0]["theme_id"], "WATER")
+        self.assertEqual(result["themes"][0]["status"], "PRESENT")
+        self.assertEqual(result["usage"]["input_tokens"], 40)
 
 
-class HistoricalResultRetrievalTests(unittest.TestCase):
+class WorkerTests(unittest.TestCase):
+    def _patches(self, job):
+        jobs = MagicMock()
+        jobs.get_item.return_value = {"Item": job}
+        return jobs
+
+    def test_stale_or_finished_invocations_exit(self):
+        for job in ({"status": "completed"}, {"status": "running", "segment": 3}):
+            jobs = self._patches(job)
+            with patch.object(processor, "jobs_table", jobs), patch.object(processor, "_fetch_ocr") as fetch:
+                processor._run_worker({"job_id": "j", "document_id": "d", "model_id": "amazon.nova-lite-v1:0", "segment": 1})
+            fetch.assert_not_called()
+
+    def test_worker_saves_progress_and_continues_near_the_time_limit(self):
+        jobs = self._patches({"status": "queued"})
+        ocr = {"layout": [{"type": "text", "page": p, "text": "word " * 600, "bbox": [0, 0, 1, 1]} for p in range(1, 5)]}
+        context = MagicMock()
+        context.get_remaining_time_in_millis.return_value = processor.SAFETY_MS  # no time left for chunks
+        with patch.object(processor, "jobs_table", jobs), \
+             patch.object(processor, "_fetch_ocr", return_value=ocr), \
+             patch.object(processor, "load_themes", return_value=(THEMES, "dynamodb")), \
+             patch.object(processor, "extract_chunks", side_effect=lambda chunks, *a, **k: a[2]), \
+             patch.object(processor, "_put_json") as put, \
+             patch.object(processor, "_continue") as cont:
+            processor._run_worker({"job_id": "j", "document_id": "d", "model_id": "amazon.nova-lite-v1:0"}, context)
+        put.assert_called_once()
+        self.assertTrue(put.call_args.args[0].endswith("_state/j.json"))
+        cont.assert_called_once()
+        self.assertEqual(cont.call_args.args[2], 1)
+
+
+class ResearchChatTests(unittest.TestCase):
+    def test_bm25_prefers_pages_with_query_terms(self):
+        ranked = _bm25_rank(["tank", "repairs"], [{"text": "Revenue table lakhs"}, {"text": "tank repairs at Kere tank"}])
+        self.assertEqual(ranked[0][1]["text"], "tank repairs at Kere tank")
+
+    @patch("lambda_extraction_processor.converse")
+    def test_chat_reads_pages_and_tables_and_verifies_citations(self, fake_converse):
+        pages = build_pages(OCR)
+        docs = [{"document_id": "doc-1", "doc_name": "Mysore report", "pages": pages, "result": None},
+                {"document_id": "doc-2", "doc_name": "Other", "pages": [{"page": 1, "text": "Nothing about it.", "tables": []}], "result": None}]
+
+        def fake(_model, _system, user, max_tokens=0):
+            self.assertIn("| Gross Revenue | 272.92 |", user)
+            sid = next(line.split("]")[0][1:] for line in user.splitlines() if line.startswith("[S") and "page 2" in line)
+            return json.dumps({"answer": f"Gross revenue was 272.92 lakhs [{sid}].",
+                               "citations": [{"source": sid, "quotation": "Gross Revenue | 272.92"}, {"source": "S99"}],
+                               "confidence": "high"}), {}
+
+        fake_converse.side_effect = fake
+        out = _chat("What was the gross revenue in lakhs?", docs, "amazon.nova-lite-v1:0")
+        self.assertEqual(len(out["citations"]), 1)
+        c = out["citations"][0]
+        self.assertEqual((c["document_id"], c["page"], c["printed_page"]), ("doc-1", 2, "14"))
+        self.assertTrue(c["quotation_verified"])
+        self.assertEqual(c["tables"], ["T2.1"])
+
+    def test_rejects_more_than_four_documents(self):
+        response = lambda_handler({
+            "requestContext": {"http": {"method": "POST"}},
+            "rawPath": "/api/extraction/chat",
+            "body": json.dumps({"question": "Compare", "documents": [{"document_id": f"doc-{i}"} for i in range(5)]}),
+        }, None)
+        self.assertEqual(response["statusCode"], 400)
+        self.assertIn("at most 4", json.loads(response["body"])["detail"])
+
+
+class RetrievalTests(unittest.TestCase):
     @patch("lambda_extraction_retrieval._get_full_result")
     @patch("lambda_extraction_retrieval._get_job")
     @patch("lambda_extraction_retrieval.results_table")
-    def test_completed_result_loads_from_index_after_job_record_expires(
-        self, results_table, get_job, get_full_result,
-    ):
-        results_table.get_item.return_value = {
-            "Item": {
-                "document_id": "doc-1",
-                "job_id": "job-1",
-                "s3_key": "jrf-task/extractions/doc-1/job-1.json",
-            },
-        }
-        get_full_result.return_value = {
-            "document_id": "doc-1",
-            "job_id": "job-1",
-            "evidence": [],
-        }
-
-        response = retrieval_handler({
-            "requestContext": {"http": {"method": "GET"}},
-            "rawPath": "/api/extraction/results/doc-1/job-1",
-        }, None)
-
+    def test_completed_result_loads_from_index(self, results_table, get_job, get_full_result):
+        results_table.get_item.return_value = {"Item": {"document_id": "doc-1", "job_id": "job-1", "s3_key": "k.json"}}
+        get_full_result.return_value = {"document_id": "doc-1", "job_id": "job-1", "evidence": []}
+        response = retrieval_handler({"requestContext": {"http": {"method": "GET"}},
+                                      "rawPath": "/api/extraction/results/doc-1/job-1"}, None)
         self.assertEqual(response["statusCode"], 200)
-        body = json.loads(response["body"])
-        self.assertEqual(body["result"]["job_id"], "job-1")
         get_job.assert_not_called()
-        get_full_result.assert_called_once_with("jrf-task/extractions/doc-1/job-1.json")
 
     @patch("lambda_extraction_retrieval._get_job", return_value=None)
     @patch("lambda_extraction_retrieval.results_table")
-    def test_unknown_result_still_returns_not_found(self, results_table, _get_job):
+    def test_unknown_result_returns_not_found(self, results_table, _get_job):
         results_table.get_item.return_value = {}
-
-        response = retrieval_handler({
-            "requestContext": {"http": {"method": "GET"}},
-            "rawPath": "/api/extraction/results/doc-1/missing-job",
-        }, None)
-
+        response = retrieval_handler({"requestContext": {"http": {"method": "GET"}},
+                                      "rawPath": "/api/extraction/results/doc-1/missing"}, None)
         self.assertEqual(response["statusCode"], 404)
-        self.assertEqual(json.loads(response["body"])["detail"], "Result not found")
+
+    def test_compare_keeps_two_runs_of_the_same_model_apart(self):
+        summaries = [{"job_id": "a", "model_id": "m", "s3_key": "a"}, {"job_id": "b", "model_id": "m", "s3_key": "b"}]
+        full = {"themes": [{"theme_id": "WATER", "theme_name": "Water", "status": "PRESENT"}], "evidence": [{}]}
+        with patch.object(retrieval, "_list_results", return_value=summaries), \
+             patch.object(retrieval, "_get_full_result", return_value=full):
+            out = retrieval._compare_results("doc-1")
+        self.assertEqual([r["job_id"] for r in out["runs"]], ["a", "b"])
+        self.assertEqual(set(out["theme_comparison"][0]["runs"]), {"a", "b"})
+
+
+class ModelTests(unittest.TestCase):
+    def test_us_profiles_use_us_east(self):
+        self.assertEqual(get_model("us.anthropic.claude-sonnet-4-6")["region"], "us-east-1")
 
 
 if __name__ == "__main__":
