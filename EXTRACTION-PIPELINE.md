@@ -52,13 +52,12 @@ headings`) used by Q&A. It is cached at `jrf-task/extractions/{doc}/pages-layout
 
 ## 3. Themes (`extraction_themes.py`)
 
-Themes come from the Entity Schema in the main app (DynamoDB
-`jrf-task-data-EntityTaxonomy`): only active rows, keys starting `__` (settings)
-skipped. Each theme carries its name, keywords and guidance, and these are written
-into the prompt. If the table cannot be read, or `THEME_SOURCE=builtin`, the 18
-built-in themes T01–T18 are used. Every result records `theme_source` and the
-`theme_catalogue` it was run with, so old runs stay interpretable after the
-schema changes.
+Every run uses the 18 BREATHE research themes T01–T18 by default (`THEME_SOURCE=builtin`).
+This is the fixed theme set for the evaluation study, so runs stay comparable. Setting
+`THEME_SOURCE=dynamodb` switches to the Entity Schema in the main app (DynamoDB
+`jrf-task-data-EntityTaxonomy`): only active rows, keys starting `__` (settings) skipped,
+each theme's name, keywords and guidance written into the prompt. Every result records
+`theme_source` and the `theme_catalogue` it was run with, so old runs stay interpretable.
 
 ## 4. Per-chunk extraction (`extraction_pipeline.py`)
 
@@ -79,6 +78,32 @@ The system prompt lists the themes and asks for one JSON object:
 
 For table evidence the model copies a row's cell text in order, so it can be
 matched back to the table.
+
+### Cut-off and unreadable answers
+
+Each model gets an output budget of `min(CHUNK_MAX_TOKENS, model limit)`: 10K for Nova
+Lite/Pro, 16K for Nova 2 Lite and Claude, 8K for Ministral. (The earlier 3,500-token budget cut
+Claude off on every chunk, so its runs came back empty while showing "completed".)
+
+- **Cut off** (stop reason `max_tokens`): the excerpt is split in two at the page marker nearest
+  the middle and each half is asked again. If a half is still cut off, the items it finished are
+  kept (`salvage_json`).
+- **Not JSON** (prose, reasoning, fences): asked once more with a reminder to return only JSON.
+- **Small slips** in otherwise complete JSON (a list closed with `}`, trailing commas) are
+  repaired (`repair_json`) before anything is retried. Nova 2 Lite does this on some chunks.
+- The two document-level calls (theme summaries, 4,000 tokens; document understanding,
+  1,500 tokens) go through `ask_json`: parse, repair or salvage, else ask once more.
+- **Inference profiles:** a model with no on-demand access in the region carries an
+  `invoke_id` in `extraction_models.py`. Nova 2 Lite is called as
+  `global.amazon.nova-2-lite-v1:0`; the Lambda role must allow that inference profile ARN and
+  the region-less foundation-model ARN `arn:aws:bedrock:::foundation-model/amazon.nova-2-lite-v1:0`.
+- Each chunk is recorded as `ok`, `recovered` or `failed`. If more than half the chunks failed
+  (`MAX_FAILED_CHUNK_SHARE`), the job is marked failed and the run is listed as `unreliable`, so an
+  unusable run is never mistaken for "the model found nothing".
+
+The result's `quality` block records, per section, how many items the model proposed, how many
+survived validation and the rejection rate, plus failed / recovered / truncated chunk counts and
+model calls. These are the numbers to report when comparing models.
 
 ## 5. Validation
 
@@ -126,7 +151,7 @@ worker:
 1. Exits if the job is already completed/failed or the event's segment is stale.
 2. Loads the OCR, themes and chunks, plus any saved progress from
    `jrf-task/extractions/_state/{job}.json`.
-3. Extracts chunks until `WORKER_SAFETY_SECONDS` (150 s) before the Lambda timeout,
+3. Extracts chunks until `WORKER_SAFETY_SECONDS` (330 s; a long answer can take ~5 min) before the Lambda timeout,
    saving progress and updating `chunks_done / chunks_total / stage` on the job.
 4. If chunks remain, it invokes itself with `segment + 1` (at most
    `WORKER_MAX_SEGMENTS`, 12) and stops. Otherwise it assembles, saves the result,

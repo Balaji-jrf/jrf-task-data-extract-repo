@@ -3,7 +3,7 @@ import Icon, { IconButton } from './Icon';
 import { docTitle } from '../lib/format';
 
 /** Claude-style left rail: new run, search, tag-grouped document list. */
-export default function Sidebar({ docs, loading, activeId, onOpen, onHome, onNew, onCollapse, user, embedded }) {
+export default function Sidebar({ docs, loading, activeId, onOpen, onHome, onNew, onEvaluation, evaluationActive, onCollapse, user, embedded }) {
   const [search, setSearch] = useState('');
   const [collapsed, setCollapsed] = useState({});
 
@@ -31,6 +31,12 @@ export default function Sidebar({ docs, loading, activeId, onOpen, onHome, onNew
         <span className="new-btn-icon"><Icon name="plus" size={14} strokeWidth={2.2} /></span>
         New extraction
       </button>
+
+      {onEvaluation && (
+        <button type="button" className={`side-link${evaluationActive ? ' is-active' : ''}`} onClick={onEvaluation}>
+          <Icon name="scale" size={14} /> Evaluation
+        </button>
+      )}
 
       <label className="search-field sidebar-search">
         <Icon name="search" size={14} />

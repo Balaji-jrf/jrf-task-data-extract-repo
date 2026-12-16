@@ -101,14 +101,15 @@ built-in theme list.
 | `JOBS_TABLE`, `RESULTS_TABLE` | `jrf-task-extraction-Jobs`, `-Results` | Tables |
 | `DOCUMENTS_TABLE` | `jrf-task-ocr-DocumentOCR` | OCR metadata |
 | `TAXONOMY_TABLE` | `jrf-task-data-EntityTaxonomy` | Theme source |
-| `THEME_SOURCE` | `dynamodb` | Set `builtin` to force the 18 built-in themes |
+| `THEME_SOURCE` | `builtin` | The 18 BREATHE research themes (T01-T18), fixed for the evaluation study. Set `dynamodb` to use the Entity Schema themes instead |
 | `S3_BUCKET` | shared bucket | |
 | `OCR_API_BASE_URL` | the API base URL | Fallback OCR fetch |
 | `MAX_CHUNK_CHARS` | `14000` | Chunk size |
 | `EXTRACTION_MAX_CONCURRENCY` | `4` | Parallel Bedrock calls |
-| `CHUNK_MAX_TOKENS` | `3500` | Output tokens per chunk call |
+| `CHUNK_MAX_TOKENS` | `12000` | Output budget per chunk call, capped by each model's own limit in `extraction_models.py` |
+| `MAX_FAILED_CHUNK_SHARE` | `0.5` | A run with more unreadable chunks than this is marked failed (`run_status: unreliable`) |
 | `MIN_EVIDENCE_CONFIDENCE` | `0.6` | Evidence below this is dropped |
-| `WORKER_SAFETY_SECONDS` | `150` | Stop and hand over this long before the Lambda timeout |
+| `WORKER_SAFETY_SECONDS` | `330` | Stop and hand over this long before the Lambda timeout |
 | `WORKER_MAX_SEGMENTS` | `12` | Maximum hand-overs per job |
 | `CHAT_CONTEXT_CHARS` | `42000` | Source text budget per question |
 

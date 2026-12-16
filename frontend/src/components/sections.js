@@ -77,9 +77,11 @@ export function Overview({ result, run, onJump }) {
     ['Model', modelName(result.model_id || run?.model_id)],
     ['Run time', runDuration({ duration_seconds: result.duration_seconds, ...run })],
     ['Chunks', chunking.chunks ? `${chunking.chunks} · ${chunking.strategy}` : result.chunk_count],
-    ['Themes from', result.theme_source === 'dynamodb' ? 'Entity schema (DynamoDB)' : result.theme_source ? 'Built-in list' : ''],
+    ['Themes from', result.theme_source === 'dynamodb' ? 'Entity schema (DynamoDB)' : result.theme_source ? 'BREATHE research themes (18)' : ''],
     ['Tokens', usage.input_tokens ? `${compact(usage.input_tokens)} in · ${compact(usage.output_tokens)} out` : ''],
     ['Tables cited', (result.tables || []).length || ''],
+    ['Chunks unreadable', result.quality ? `${result.quality.chunks_failed} of ${result.quality.chunks}${result.quality.chunks_recovered ? ` · ${result.quality.chunks_recovered} recovered` : ''}` : ''],
+    ['Quotes rejected', result.quality?.proposed?.evidence ? `${result.quality.rejected.evidence} of ${result.quality.proposed.evidence} evidence (${Math.round((result.quality.rejection_rate.evidence || 0) * 100)}%)` : ''],
   ].filter(([, v]) => v);
 
   return (

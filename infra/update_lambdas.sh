@@ -17,7 +17,7 @@ ROLE_NAME="${ROLE_NAME:-jrf-task-extraction-role}"
 cd "$(dirname "$0")/../backend"
 mkdir -p dist && rm -f dist/processor.zip dist/retrieval.zip
 zip -q dist/processor.zip lambda_extraction_processor.py extraction_chunker.py extraction_models.py \
-  extraction_pipeline.py extraction_themes.py
+  extraction_pipeline.py extraction_themes.py extraction_evaluation.py
 zip -q dist/retrieval.zip lambda_extraction_retrieval.py
 echo "Built backend/dist/processor.zip and backend/dist/retrieval.zip"
 [[ "${1:-}" == "--dry-run" ]] && exit 0
@@ -39,4 +39,4 @@ aws lambda update-function-code --function-name "$RETRIEVAL_FN" --zip-file fileb
   --region "$REGION" --output text --query 'LastModified'
 aws lambda put-function-event-invoke-config --function-name "$PROCESSOR_FN" --maximum-retry-attempts 0 \
   --region "$REGION" --output text --query 'FunctionArn'
-echo "Done. Optional env on $PROCESSOR_FN: MAX_CHUNK_CHARS (14000), EXTRACTION_MAX_CONCURRENCY (4), CHUNK_MAX_TOKENS (3500)."
+echo "Done. Optional env on $PROCESSOR_FN: MAX_CHUNK_CHARS (14000), EXTRACTION_MAX_CONCURRENCY (4), CHUNK_MAX_TOKENS (12000, capped per model)."
