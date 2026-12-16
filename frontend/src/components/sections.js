@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import Icon from './Icon';
-import RelationshipMap from './RelationshipMap';
-import { STATUS_META, STATUS_ORDER } from '../lib/format';
+import RelationGraph from './RelationGraph';
+import { compact, modelName, runDuration, STATUS_META, STATUS_ORDER } from '../lib/format';
 
 export const SECTIONS = [
   { id: 'overview', label: 'Overview', icon: 'overview' },
@@ -65,22 +65,31 @@ function Empty({ icon = 'file', title, hint }) {
 const includes = (q, ...vals) => !q || vals.join(' ').toLowerCase().includes(q.toLowerCase());
 
 // ── Overview ──────────────────────────────────────────────────────────────────
-export function Overview({ result, onJump }) {
+export function Overview({ result, run, onJump }) {
   const du = result.document_understanding || {};
   const themes = result.themes || [];
   const byStatus = STATUS_ORDER.map(s => ({ s, n: themes.filter(t => t.status === s).length }));
   const stats = SECTIONS.filter(s => s.count).map(s => ({ ...s, n: s.count(result) }));
-  const fields = Object.entries(du).filter(([, v]) => v && typeof v !== 'object');
-  const title = du.title;
+  const fields = Object.entries(du).filter(([k, v]) => v && typeof v !== 'object' && k !== 'title');
+  const usage = result.usage || {};
+  const chunking = result.chunking || {};
+  const runFacts = [
+    ['Model', modelName(result.model_id || run?.model_id)],
+    ['Run time', runDuration({ duration_seconds: result.duration_seconds, ...run })],
+    ['Chunks', chunking.chunks ? `${chunking.chunks} · ${chunking.strategy}` : result.chunk_count],
+    ['Themes from', result.theme_source === 'dynamodb' ? 'Entity schema (DynamoDB)' : result.theme_source ? 'Built-in list' : ''],
+    ['Tokens', usage.input_tokens ? `${compact(usage.input_tokens)} in · ${compact(usage.output_tokens)} out` : ''],
+    ['Tables cited', (result.tables || []).length || ''],
+  ].filter(([, v]) => v);
 
   return (
     <div className="overview">
-      {title && <h2 className="overview-title">{title}</h2>}
+      {du.title && <h2 className="overview-title">{du.title}</h2>}
       <div className="stat-grid">
         {stats.map(s => (
           <button key={s.id} type="button" className="stat-card" onClick={() => onJump(s.id)}>
             <span className="stat-icon"><Icon name={s.icon} size={15} /></span>
-            <span className="stat-value">{s.n}{s.id === 'themes' && <small>/{themes.length || 18}</small>}</span>
+            <span className="stat-value">{s.n}{s.id === 'themes' && <small>/{themes.length || '—'}</small>}</span>
             <span className="stat-label">{s.label}</span>
           </button>
         ))}
@@ -106,9 +115,18 @@ export function Overview({ result, onJump }) {
         <div className="card">
           <div className="card-title">Document understanding</div>
           <dl className="meta-grid">
-            {fields.filter(([k]) => k !== 'title').map(([k, v]) => (
+            {fields.map(([k, v]) => (
               <div key={k} className={String(v).length > 90 ? 'span-all' : ''}><dt>{k.replace(/_/g, ' ')}</dt><dd>{String(v)}</dd></div>
             ))}
+          </dl>
+        </div>
+      )}
+
+      {runFacts.length > 0 && (
+        <div className="card">
+          <div className="card-title">About this run</div>
+          <dl className="meta-grid compact">
+            {runFacts.map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}
           </dl>
         </div>
       )}
@@ -116,13 +134,63 @@ export function Overview({ result, onJump }) {
   );
 }
 
+// ── Tables cited as evidence ──────────────────────────────────────────────────
+function tableById(result, id) {
+  return (result?.tables || []).find(t => t.table_id === id);
+}
+
+export function TableBlock({ table, onOpen, max = 12 }) {
+  const [all, setAll] = useState(false);
+  if (!table) return null;
+  const rows = table.rows || [];
+  const shown = all ? rows : rows.slice(0, max);
+  return (
+    <div className="table-block">
+      <div className="table-block-head">
+        <Icon name="table" size={13} /><b>Table {table.table_id}</b>
+        <span className="muted-count">{rows.length} rows</span>
+        <span className="spacer" />
+        <PageChip page={table.page} label={`Table ${table.table_id}`} text="" onOpen={onOpen} />
+      </div>
+      <div className="table-scroll">
+        <table className="mini-table">
+          <tbody>
+            {shown.map((r, i) => (
+              <tr key={i}>{(Array.isArray(r) ? r : Object.values(r || {})).map((c, j) => i === 0 ? <th key={j}>{String(c ?? '')}</th> : <td key={j}>{String(c ?? '')}</td>)}</tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {rows.length > max && <button type="button" className="ghost-link" onClick={() => setAll(a => !a)}>{all ? 'Show fewer rows' : `Show all ${rows.length} rows`}</button>}
+    </div>
+  );
+}
+
+function TableRefs({ ids = [], result, onOpen }) {
+  const [open, setOpen] = useState('');
+  if (!ids.length) return null;
+  return (
+    <>
+      <div className="chip-row">
+        <span className="micro-label">Tables</span>
+        {ids.map(id => (
+          <button key={id} type="button" className={`filter-chip small${open === id ? ' is-active' : ''}`} onClick={() => setOpen(o => (o === id ? '' : id))} disabled={!tableById(result, id)}>
+            <Icon name="table" size={11} /> {id}
+          </button>
+        ))}
+      </div>
+      {open && <TableBlock table={tableById(result, open)} onOpen={onOpen} />}
+    </>
+  );
+}
+
 // ── Themes ────────────────────────────────────────────────────────────────────
-export function Themes({ themes = [], onOpen, activeLabel }) {
+export function Themes({ themes = [], result, onOpen, activeLabel }) {
   const [status, setStatus] = useState('');
   const [search, setSearch] = useState('');
   const [open, setOpen] = useState({});
   if (!themes.length) return <Empty icon="layers" title="No themes extracted" />;
-  const sorted = [...themes].sort((a, b) => STATUS_ORDER.indexOf(a.status) - STATUS_ORDER.indexOf(b.status));
+  const sorted = [...themes].sort((a, b) => STATUS_ORDER.indexOf(a.status) - STATUS_ORDER.indexOf(b.status) || (b.evidence_count || 0) - (a.evidence_count || 0));
   const list = sorted.filter(t => (!status ? t.status !== 'NOT_FOUND' : t.status === status) && includes(search, t.theme_name, t.summary, t.theme_id));
   const notFound = themes.filter(t => t.status === 'NOT_FOUND').length;
   return (
@@ -142,6 +210,7 @@ export function Themes({ themes = [], onOpen, activeLabel }) {
               <button type="button" className="item-head" onClick={() => setOpen(o => ({ ...o, [t.theme_id]: !isOpen }))} aria-expanded={isOpen}>
                 <span className="item-code">{t.theme_id}</span>
                 <span className="item-title">{t.theme_name}</span>
+                {t.evidence_count > 0 && <span className="muted-count" title="Evidence items">{t.evidence_count} evidence</span>}
                 <StatusPill status={t.status} />
                 <Icon name="chevDown" size={14} className={`chev${isOpen ? ' is-open' : ''}`} />
               </button>
@@ -150,10 +219,11 @@ export function Themes({ themes = [], onOpen, activeLabel }) {
                   {t.summary && <p className="prose">{t.summary}</p>}
                   {t.page_refs?.length > 0 && (
                     <div className="chip-row">
-                      <span className="micro-label">Sources</span>
+                      <span className="micro-label">Pages</span>
                       {t.page_refs.map(p => <PageChip key={p} page={p} label={`Theme ${t.theme_id}`} text={t.summary} onOpen={onOpen} active={activeLabel === `Theme ${t.theme_id}`} />)}
                     </div>
                   )}
+                  <TableRefs ids={t.table_refs} result={result} onOpen={onOpen} />
                 </div>
               )}
             </article>
@@ -170,15 +240,20 @@ export function Themes({ themes = [], onOpen, activeLabel }) {
 }
 
 // ── Evidence ──────────────────────────────────────────────────────────────────
-export function Evidence({ evidence = [], themes = [], onOpen, activeLabel }) {
+export function Evidence({ evidence = [], themes = [], result, onOpen, activeLabel }) {
   const [theme, setTheme] = useState('');
+  const [kind, setKind] = useState('');
   const [search, setSearch] = useState('');
   const [sort, setSort] = useState('page');
+  const [openTable, setOpenTable] = useState('');
   const names = useMemo(() => Object.fromEntries(themes.map(t => [t.theme_id, t.theme_name])), [themes]);
   if (!evidence.length) return <Empty icon="quote" title="No evidence extracted" />;
   const ids = [...new Set(evidence.map(e => e.theme_id))].sort();
+  const tableCount = evidence.filter(e => e.source_type === 'table' || e.table_id).length;
   const list = evidence
-    .filter(e => (!theme || e.theme_id === theme) && includes(search, e.statement, e.quotation))
+    .filter(e => (!theme || e.theme_id === theme)
+      && (!kind || (kind === 'table' ? (e.source_type === 'table' || e.table_id) : !(e.source_type === 'table' || e.table_id)))
+      && includes(search, e.statement, e.quotation))
     .sort((a, b) => sort === 'page' ? (a.page || 0) - (b.page || 0) : (b.confidence || 0) - (a.confidence || 0));
   return (
     <div>
@@ -187,25 +262,42 @@ export function Evidence({ evidence = [], themes = [], onOpen, activeLabel }) {
           <option value="">All themes</option>
           {ids.map(id => <option key={id} value={id}>{id} · {names[id] || ''}</option>)}
         </select>
+        {tableCount > 0 && (
+          <div className="segmented small" role="group" aria-label="Source type">
+            <button type="button" className={!kind ? 'is-active' : ''} onClick={() => setKind('')}>All</button>
+            <button type="button" className={kind === 'text' ? 'is-active' : ''} onClick={() => setKind('text')}>Text</button>
+            <button type="button" className={kind === 'table' ? 'is-active' : ''} onClick={() => setKind('table')}>Tables · {tableCount}</button>
+          </div>
+        )}
         <select className="mini-select" value={sort} onChange={e => setSort(e.target.value)} aria-label="Sort evidence">
           <option value="page">By page</option>
           <option value="confidence">By confidence</option>
         </select>
       </Toolbar>
       <div className="stack">
-        {list.map((e, i) => (
-          <article key={e.evidence_id || i} className={`item-card evidence${activeLabel === (e.evidence_id || `E${i}`) ? ' is-linked' : ''}`}>
-            <div className="item-meta">
-              {e.evidence_id && <span className="item-code">{e.evidence_id}</span>}
-              <span className="pill tone-green" title={names[e.theme_id]}>{e.theme_id}</span>
-              <Confidence value={e.confidence} />
-              <span className="spacer" />
-              <PageChip page={e.page} label={e.evidence_id || `E${i}`} text={e.quotation || e.statement} onOpen={onOpen} active={activeLabel === (e.evidence_id || `E${i}`)} />
-            </div>
-            <p className="prose strong">{e.statement}</p>
-            {e.quotation && <blockquote className="quote">“{e.quotation}”</blockquote>}
-          </article>
-        ))}
+        {list.map((e, i) => {
+          const label = e.evidence_id || `E${i}`;
+          const table = e.table_id && tableById(result, e.table_id);
+          return (
+            <article key={label} className={`item-card evidence${activeLabel === label ? ' is-linked' : ''}`}>
+              <div className="item-meta">
+                {e.evidence_id && <span className="item-code">{e.evidence_id}</span>}
+                <span className="pill tone-green" title={names[e.theme_id]}>{e.theme_id} · {names[e.theme_id] || ''}</span>
+                {e.table_id && (
+                  <button type="button" className={`pill tone-blue pill-btn${openTable === label ? ' is-active' : ''}`} onClick={() => setOpenTable(o => (o === label ? '' : label))} disabled={!table} title={table ? 'Show table rows' : 'Table not stored in this run'}>
+                    <Icon name="table" size={10} /> {e.table_id}
+                  </button>
+                )}
+                <Confidence value={e.confidence} />
+                <span className="spacer" />
+                <PageChip page={e.page} label={label} text={e.quotation || e.statement} onOpen={onOpen} active={activeLabel === label} />
+              </div>
+              <p className="prose strong">{e.statement}</p>
+              {e.quotation && <blockquote className="quote">“{e.quotation}”</blockquote>}
+              {openTable === label && <TableBlock table={table} onOpen={onOpen} />}
+            </article>
+          );
+        })}
       </div>
     </div>
   );
@@ -256,7 +348,7 @@ export function Entities({ entities = [], onOpen }) {
 // ── Relationships ─────────────────────────────────────────────────────────────
 export function Relationships({ result, onOpen }) {
   const [search, setSearch] = useState('');
-  const [showMap, setShowMap] = useState(false);
+  const [mode, setMode] = useState('network');
   const rels = result.relationships || [];
   if (!rels.length) return <Empty icon="link" title="No relationships extracted" />;
   const list = rels.filter(r => includes(search, r.subject, r.action, r.object, r.quotation));
@@ -266,31 +358,32 @@ export function Relationships({ result, onOpen }) {
   return (
     <div>
       <Toolbar search={search} onSearch={setSearch} placeholder="Search subject, action, object…" count={list.length}>
-        <FilterChip active={showMap} onClick={() => setShowMap(s => !s)}>{showMap ? 'Hide network map' : 'Show network map'}</FilterChip>
+        <div className="segmented small" role="tablist" aria-label="Relationship view">
+          <button type="button" className={mode === 'network' ? 'is-active' : ''} onClick={() => setMode('network')}><Icon name="network" size={13} /> Network</button>
+          <button type="button" className={mode === 'list' ? 'is-active' : ''} onClick={() => setMode('list')}><Icon name="list" size={13} /> List</button>
+        </div>
       </Toolbar>
-      {showMap && (
-        <div className="relmap-scope">
-          <RelationshipMap relationships={list} events={result.events || []} entities={result.entities || []} result={result} search={search} />
+      {mode === 'network' && <RelationGraph result={result} relationships={list} onOpen={onOpen} />}
+      {mode === 'list' && (
+        <div className="stack">
+          {groups.map(([subject, items]) => (
+            <article key={subject} className="item-card">
+              <div className="rel-subject"><span className="dot" />{subject}<span className="muted-count">{items.length}</span></div>
+              <ul className="rel-list">
+                {items.map((r, i) => (
+                  <li key={r.rel_id || i}>
+                    <span className="rel-action">{r.action}</span>
+                    <Icon name="arrowRight" size={13} className="muted" />
+                    <span className="rel-object">{r.object}</span>
+                    <span className="spacer" />
+                    <PageChip page={r.page} label={r.rel_id || subject} text={r.quotation} onOpen={onOpen} />
+                  </li>
+                ))}
+              </ul>
+            </article>
+          ))}
         </div>
       )}
-      <div className="stack">
-        {groups.map(([subject, items]) => (
-          <article key={subject} className="item-card">
-            <div className="rel-subject"><span className="dot" />{subject}<span className="muted-count">{items.length}</span></div>
-            <ul className="rel-list">
-              {items.map((r, i) => (
-                <li key={r.rel_id || i}>
-                  <span className="rel-action">{r.action}</span>
-                  <Icon name="arrowRight" size={13} className="muted" />
-                  <span className="rel-object">{r.object}</span>
-                  <span className="spacer" />
-                  <PageChip page={r.page} label={r.rel_id || subject} text={r.quotation} onOpen={onOpen} />
-                </li>
-              ))}
-            </ul>
-          </article>
-        ))}
-      </div>
     </div>
   );
 }
@@ -335,33 +428,48 @@ export function Timeline({ events = [], onOpen }) {
 }
 
 // ── Governance ────────────────────────────────────────────────────────────────
-export function Governance({ matrix = [], onOpen }) {
+export function Governance({ matrix = [], result, onOpen }) {
   const [search, setSearch] = useState('');
   const [resource, setResource] = useState('');
+  const [quotes, setQuotes] = useState(false);
   if (!matrix.length) return <Empty icon="scale" title="No governance data extracted" />;
+  const names = Object.fromEntries((result?.themes || []).map(t => [t.theme_id, t.theme_name]));
+  const list = matrix.filter(r => (!resource || r.resource === resource) && includes(search, r.resource, r.actor, r.arrangement, r.quotation));
+  const groups = {};
+  list.forEach(r => { (groups[r.resource || 'Unspecified'] ||= []).push(r); });
+  const ordered = Object.entries(groups).sort((a, b) => b[1].length - a[1].length);
   const resources = Object.entries(matrix.reduce((m, r) => ({ ...m, [r.resource]: (m[r.resource] || 0) + 1 }), {}))
-    .sort((a, b) => b[1] - a[1]).slice(0, 8);
-  const list = matrix.filter(r => (!resource || r.resource === resource) && includes(search, r.resource, r.actor, r.arrangement));
+    .sort((a, b) => b[1] - a[1]);
   return (
     <div>
       <Toolbar search={search} onSearch={setSearch} placeholder="Search resource, actor, arrangement…" count={list.length}>
-        <FilterChip active={!resource} onClick={() => setResource('')}>All</FilterChip>
-        {resources.map(([r, n]) => <FilterChip key={r} active={resource === r} onClick={() => setResource(r)}>{r} · {n}</FilterChip>)}
+        <select className="mini-select" value={resource} onChange={e => setResource(e.target.value)} aria-label="Filter by resource">
+          <option value="">All resources · {resources.length}</option>
+          {resources.map(([r, n]) => <option key={r} value={r}>{r} · {n}</option>)}
+        </select>
+        <FilterChip active={quotes} onClick={() => setQuotes(q => !q)}>Show quotations</FilterChip>
       </Toolbar>
-      <div className="table-wrap">
-        <table className="data-table">
-          <thead><tr><th>Resource</th><th>Actor / institution</th><th>Arrangement</th><th>Source</th></tr></thead>
-          <tbody>
-            {list.map((r, i) => (
-              <tr key={r.matrix_id || i}>
-                <td><span className="pill tone-ink">{r.resource}</span></td>
-                <td>{r.actor}</td>
-                <td className="prose">{r.arrangement}</td>
-                <td><PageChip page={r.page} label={r.matrix_id || r.resource} text={r.arrangement} onOpen={onOpen} /></td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+      <div className="gov-groups">
+        {ordered.map(([res, rows]) => (
+          <section key={res} className="gov-group">
+            <header><strong>{res}</strong><span className="muted-count">{rows.length}</span></header>
+            <ul>
+              {rows.map((r, i) => (
+                <li key={r.matrix_id || i} className="gov-row">
+                  <div className="gov-actor">{r.actor || <span className="muted">Unspecified actor</span>}</div>
+                  <div className="gov-text">
+                    <p>{r.arrangement}</p>
+                    {quotes && r.quotation && <blockquote className="quote small">“{r.quotation}”</blockquote>}
+                  </div>
+                  <div className="gov-meta">
+                    {r.theme_id && <span className="pill tone-green" title={names[r.theme_id]}>{r.theme_id}</span>}
+                    <PageChip page={r.page} label={r.matrix_id || r.resource} text={r.quotation || r.arrangement} onOpen={onOpen} />
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </section>
+        ))}
       </div>
     </div>
   );

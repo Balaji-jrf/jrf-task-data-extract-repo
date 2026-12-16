@@ -2,6 +2,11 @@ import React from 'react';
 
 // Minimal stroke icon set (24px grid), so the app needs no icon dependency.
 const PATHS = {
+  table: 'M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z M3 10h18 M3 15h18 M9 10v11',
+  clock: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z M12 7v5l3 2',
+  network: 'M6 8a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z M18 10a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z M9 21a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z M8 6.5l7.6 1.3 M6.6 8l1.6 8.1 M16.4 9.8l-5.8 7.4',
+  list: 'M8 6h13 M8 12h13 M8 18h13 M3.5 6h.01 M3.5 12h.01 M3.5 18h.01',
+  check: 'M5 12l5 5L20 7',
   sidebar: 'M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z M9 3v18',
   plus: 'M12 5v14 M5 12h14',
   search: 'M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z M21 21l-4.3-4.3',

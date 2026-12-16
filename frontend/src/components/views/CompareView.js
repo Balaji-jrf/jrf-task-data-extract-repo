@@ -3,7 +3,7 @@ import Icon from '../Icon';
 import PdfViewer from '../PdfViewer';
 import { SECTIONS, StatusPill } from '../sections';
 import { useResult, useRuns } from '../../lib/useResult';
-import { docTitle, modelName, shortDate, STATUS_META } from '../../lib/format';
+import { docTitle, modelName, runDuration, shortDate, STATUS_META } from '../../lib/format';
 
 /**
  * Side-by-side comparison of two documents, or two runs of one document.
@@ -108,7 +108,7 @@ function ComparePane({ side, docs, state, setState, runs, result, other, onPage 
           disabled={!runs.length}
         >
           {!runs.length && <option value="">No runs</option>}
-          {runs.map(r => <option key={r.job_id} value={r.job_id}>{modelName(r.model_id)} · {shortDate(r.completed_at)}</option>)}
+          {runs.map(r => <option key={r.job_id} value={r.job_id}>{modelName(r.model_id)} · {shortDate(r.completed_at)}{runDuration(r) ? ` · ${runDuration(r)}` : ''} · {r.evidence_count ?? 0} ev.</option>)}
         </select>
         <div className="segmented small">
           <button type="button" className={state.mode === 'results' ? 'is-active' : ''} onClick={() => setState(s => ({ ...s, mode: 'results' }))}>Results</button>

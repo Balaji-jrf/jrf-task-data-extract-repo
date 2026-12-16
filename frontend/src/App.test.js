@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import App from './App';
 
 jest.mock('react-pdf', () => ({
@@ -22,6 +22,8 @@ jest.mock('./api', () => ({
   chatWithDocument: () => Promise.resolve({}),
   startExtraction: () => Promise.resolve({}),
   pollJobUntilDone: () => Promise.resolve({}),
+  DEFAULT_DOCUMENT_TAGS: ['Historical Document', 'Policy Document', 'Archival Record'],
+  fetchDocumentTags: () => Promise.resolve(['Historical Document', 'Policy Document', 'Archival Record']),
 }));
 
 beforeEach(() => localStorage.clear());
@@ -31,4 +33,12 @@ test('shows the document library with documents from the API', async () => {
   expect(screen.getByRole('heading', { name: 'Document library' })).toBeInTheDocument();
   await waitFor(() => expect(screen.getAllByText('Dewan Address 1913').length).toBeGreaterThan(0));
   expect(screen.getAllByRole("button", { name: /New extraction/ }).length).toBe(2);
+});
+
+test('library filters use the shared document tags with counts', async () => {
+  render(<App />);
+  const group = await screen.findByRole('group', { name: 'Filter by document type' });
+  await waitFor(() => expect(within(group).getByRole('button', { name: /Policy Document 0/ })).toBeInTheDocument());
+  expect(within(group).getByRole('button', { name: /Historical Document 1/ })).toBeInTheDocument();
+  expect(within(group).getByRole('button', { name: /Archival Record 0/ })).toBeInTheDocument();
 });

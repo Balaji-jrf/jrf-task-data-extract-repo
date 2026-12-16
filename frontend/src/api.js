@@ -93,3 +93,18 @@ export async function chatWithDocument(document_id, question, model_id, job_id) 
 export async function chatWithDocuments(documents, question, model_id) {
   return _post('/api/extraction/chat', { documents, question, model_id });
 }
+
+// ── Shared document tags (stored by the main app in the taxonomy table) ─────
+export const DEFAULT_DOCUMENT_TAGS = ['Historical Document', 'Policy Document', 'Archival Record'];
+let tagsPromise = null;
+export function fetchDocumentTags() {
+  if (!tagsPromise) {
+    tagsPromise = _get('/api/database/taxonomy')
+      .then(d => {
+        const tags = d?.settings?.document_tags;
+        return Array.isArray(tags) && tags.length ? tags : DEFAULT_DOCUMENT_TAGS;
+      })
+      .catch(() => { tagsPromise = null; return DEFAULT_DOCUMENT_TAGS; });
+  }
+  return tagsPromise;
+}

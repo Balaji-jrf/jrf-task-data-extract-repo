@@ -24,12 +24,12 @@ export default function AskView({ doc, run, result, models, onCite }) {
 
   async function send(q = input) {
     const question = q.trim();
-    if (!question || loading || !run) return;
+    if (!question || loading) return;
     setInput('');
     setMessages(m => [...m, { role: 'user', text: question }]);
     setLoading(true);
     try {
-      const data = await chatWithDocument(doc.document_id, question, modelId, run.job_id);
+      const data = await chatWithDocument(doc.document_id, question, modelId, run?.job_id);
       setMessages(m => [...m, { role: 'assistant', ...data }]);
     } catch (e) {
       setMessages(m => [...m, { role: 'error', text: e.message }]);
@@ -37,6 +37,7 @@ export default function AskView({ doc, run, result, models, onCite }) {
   }
 
   const evidenceById = Object.fromEntries((result?.evidence || []).map(e => [e.evidence_id, e]));
+  const openCite = c => c?.page && onCite({ page: Number(c.page), label: c.source_id, text: c.quotation || '' });
 
   return (
     <div className="ask-view">
@@ -46,10 +47,10 @@ export default function AskView({ doc, run, result, models, onCite }) {
             <div className="ask-empty">
               <div className="ask-mark"><Icon name="sparkle" size={22} /></div>
               <h2>Ask about {docTitle(doc)}</h2>
-              <p>Answers are grounded in this run's extracted evidence and cite it, so you can check every claim against the page.</p>
+              <p>Answers search every page of the document (text, tables and layout) plus {run ? "this run's" : 'any'} extracted evidence, and cite each source so you can check it on the page.</p>
               <div className="suggestions">
                 {SUGGESTIONS.map(s => (
-                  <button key={s} type="button" onClick={() => send(s)} disabled={!run}>{s}</button>
+                  <button key={s} type="button" onClick={() => send(s)}>{s}</button>
                 ))}
               </div>
             </div>
@@ -61,11 +62,25 @@ export default function AskView({ doc, run, result, models, onCite }) {
               {m.role === 'assistant' && (
                 <div className="answer">
                   {m.confidence && <span className={`pill conf-${m.confidence}`}>{String(m.confidence).replace(/_/g, ' ')} confidence</span>}
-                  <p>{m.answer}</p>
-                  {m.key_facts?.length > 0 && <ul>{m.key_facts.map((f, j) => <li key={j}>{f}</li>)}</ul>}
-                  {(m.cited_evidence_ids?.length > 0 || m.entities_mentioned?.length > 0) && (
+                  <p className="answer-text">{withCitations(m.answer, m.citations, cite => openCite(cite))}</p>
+                  {m.key_facts?.length > 0 && <ul>{m.key_facts.map((f, j) => <li key={j}>{withCitations(f, m.citations, openCite)}</li>)}</ul>}
+                  {m.citations?.length > 0 && (
+                    <ol className="cite-list">
+                      {m.citations.map(c => (
+                        <li key={c.source_id}>
+                          <button type="button" className="cite-head" onClick={() => openCite(c)} disabled={!c.page}>
+                            <b>{c.source_id}</b>
+                            <span className="grow">{c.kind === 'evidence' && c.evidence_id ? `Evidence ${c.evidence_id}` : 'Page text'}{c.tables?.length ? ` · table ${c.tables.join(', ')}` : ''}</span>
+                            <span className="page-chip">p.{c.page}{c.printed_page ? ` (printed ${c.printed_page})` : ''}</span>
+                          </button>
+                          {c.quotation && <blockquote className="quote small">“{c.quotation}” <span className="verified" title="Quotation found word-for-word in the source"><Icon name="check" size={11} /> verified</span></blockquote>}
+                        </li>
+                      ))}
+                    </ol>
+                  )}
+                  {!m.citations?.length && m.cited_evidence_ids?.length > 0 && (
                     <div className="chip-row wrap">
-                      {(m.cited_evidence_ids || []).map(id => {
+                      {m.cited_evidence_ids.map(id => {
                         const ev = evidenceById[id];
                         return (
                           <button key={id} type="button" className="page-chip" disabled={!ev?.page}
@@ -75,9 +90,12 @@ export default function AskView({ doc, run, result, models, onCite }) {
                           </button>
                         );
                       })}
-                      {(m.entities_mentioned || []).map(e => <span key={e} className="meta-tag">{e}</span>)}
                     </div>
                   )}
+                  {m.entities_mentioned?.length > 0 && (
+                    <div className="chip-row wrap">{m.entities_mentioned.map(e => <span key={e} className="meta-tag">{e}</span>)}</div>
+                  )}
+                  {m.sources_considered && <p className="answer-foot">Searched {m.sources_considered.pages} pages and {m.sources_considered.evidence} evidence items.</p>}
                 </div>
               )}
             </div>
@@ -93,15 +111,14 @@ export default function AskView({ doc, run, result, models, onCite }) {
             value={input}
             onChange={e => setInput(e.target.value)}
             onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }}
-            placeholder={run ? 'Ask a research question… (Enter to send, Shift+Enter for a new line)' : 'Run an extraction first to ask questions'}
-            disabled={!run}
+            placeholder="Ask a research question… (Enter to send, Shift+Enter for a new line)"
           />
           <div className="composer-foot">
             <select className="mini-select" value={modelId} onChange={e => setModelId(e.target.value)} aria-label="Answer model">
               {models.map(m => <option key={m.model_id} value={m.model_id}>{m.label}</option>)}
             </select>
             {messages.length > 0 && <button type="button" className="btn-quiet" onClick={() => setMessages([])}>Clear</button>}
-            <button type="submit" className="send-btn" disabled={!input.trim() || loading || !run} aria-label="Send">
+            <button type="submit" className="send-btn" disabled={!input.trim() || loading} aria-label="Send">
               <Icon name="send" size={15} />
             </button>
           </div>
@@ -109,4 +126,20 @@ export default function AskView({ doc, run, result, models, onCite }) {
       </div>
     </div>
   );
+}
+
+/** Turn "[S3]" markers in an answer into small buttons that open the cited page. */
+function withCitations(text, citations, onClick) {
+  if (!text) return null;
+  const byId = Object.fromEntries((citations || []).map(c => [c.source_id, c]));
+  return String(text).split(/(\[S\d+\])/g).map((part, i) => {
+    const id = part.match(/^\[(S\d+)\]$/)?.[1];
+    if (!id) return part;
+    const c = byId[id];
+    return (
+      <button key={i} type="button" className="cite-mark" disabled={!c} onClick={() => onClick(c)} title={c ? `Page ${c.page}` : id}>
+        {id.slice(1)}
+      </button>
+    );
+  });
 }

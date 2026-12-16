@@ -1,6 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import Icon from '../Icon';
 import { docTitle, shortDate } from '../../lib/format';
+import { DEFAULT_DOCUMENT_TAGS, fetchDocumentTags } from '../../api';
+
+const UNTAGGED = '__untagged__';
+const tagOf = d => { const t = d.doc_tag?.trim() || ''; return /^untagged$/i.test(t) ? '' : t; };
+const sameTag = (a, b) => a.toLowerCase() === b.toLowerCase();
 
 const COLS = [
   { id: 'name', label: 'Document', get: d => docTitle(d).toLowerCase() },
@@ -16,12 +21,23 @@ export default function LibraryView({ docs, loading, error, onOpen, onNew }) {
   const [tag, setTag] = useState('');
   const [sort, setSort] = useState({ id: 'uploaded', dir: -1 });
 
-  const tags = useMemo(() => [...new Set(docs.map(d => d.doc_tag?.trim() || 'Untagged'))].sort(), [docs]);
+  const [preset, setPreset] = useState(DEFAULT_DOCUMENT_TAGS);
+  useEffect(() => { fetchDocumentTags().then(setPreset); }, []);
+
+  // Preset tags (from the shared database setting) first, then any custom tags in use, then Untagged.
+  const tags = useMemo(() => {
+    const count = t => docs.filter(d => (t === UNTAGGED ? !tagOf(d) : sameTag(tagOf(d), t))).length;
+    const custom = [...new Set(docs.map(tagOf).filter(t => t && !preset.some(p => sameTag(p, t))))].sort();
+    const out = [...preset, ...custom].map(t => ({ id: t, label: t, n: count(t), custom: custom.includes(t) }));
+    const untagged = count(UNTAGGED);
+    if (untagged) out.push({ id: UNTAGGED, label: 'Untagged', n: untagged });
+    return out;
+  }, [docs, preset]);
   const pages = docs.reduce((n, d) => n + (Number(d.total_pages) || 0), 0);
   const rows = useMemo(() => {
     const col = COLS.find(c => c.id === sort.id);
     return docs
-      .filter(d => (!tag || (d.doc_tag?.trim() || 'Untagged') === tag) && docTitle(d).toLowerCase().includes(search.toLowerCase()))
+      .filter(d => (!tag || (tag === UNTAGGED ? !tagOf(d) : sameTag(tagOf(d), tag))) && docTitle(d).toLowerCase().includes(search.toLowerCase()))
       .sort((a, b) => { const x = col.get(a), y = col.get(b); return (x > y ? 1 : x < y ? -1 : 0) * sort.dir; });
   }, [docs, tag, search, sort]);
 
@@ -35,7 +51,7 @@ export default function LibraryView({ docs, loading, error, onOpen, onNew }) {
           <div className="hero-stats">
             <div><b>{docs.length}</b><span>documents</span></div>
             <div><b>{pages.toLocaleString()}</b><span>pages digitised</span></div>
-            <div><b>{tags.length}</b><span>document types</span></div>
+            <div><b>{tags.filter(t => t.n && t.id !== UNTAGGED).length}</b><span>document types</span></div>
           </div>
         </header>
 
@@ -44,9 +60,13 @@ export default function LibraryView({ docs, loading, error, onOpen, onNew }) {
             <Icon name="search" size={14} />
             <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search by title…" />
           </label>
-          <div className="chip-row">
-            <button type="button" className={`filter-chip${!tag ? ' is-active' : ''}`} onClick={() => setTag('')}>All</button>
-            {tags.map(t => <button key={t} type="button" className={`filter-chip${tag === t ? ' is-active' : ''}`} onClick={() => setTag(t)}>{t}</button>)}
+          <div className="chip-row tag-filter" role="group" aria-label="Filter by document type">
+            <button type="button" className={`filter-chip${!tag ? ' is-active' : ''}`} onClick={() => setTag('')}>All <em>{docs.length}</em></button>
+            {tags.map(t => (
+              <button key={t.id} type="button" className={`filter-chip${tag === t.id ? ' is-active' : ''}${t.custom ? ' is-custom' : ''}`} onClick={() => setTag(tag === t.id ? '' : t.id)} title={t.custom ? 'Custom tag' : undefined}>
+                {t.label} <em>{t.n}</em>
+              </button>
+            ))}
           </div>
           <button type="button" className="btn-primary" onClick={onNew}><Icon name="plus" size={14} /> New extraction</button>
         </div>

@@ -3,7 +3,7 @@ import './App.css';
 import { fetchDocuments, fetchExtractionModels } from './api';
 import { isEmbedded, useEmbeddedSession } from './lib/embed';
 import { useResult, useRuns } from './lib/useResult';
-import { docTitle, modelName, shortDate } from './lib/format';
+import { docTitle } from './lib/format';
 import Icon, { IconButton } from './components/Icon';
 import Sidebar from './components/Sidebar';
 import NewExtraction from './components/NewExtraction';
@@ -35,7 +35,8 @@ export default function App() {
   const [section, setSection] = useState('overview');
   const [source, setSource] = useState(null);
   const [readerPage, setReaderPage] = useState(1);
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const narrow = () => typeof window !== 'undefined' && window.innerWidth <= 900;
+  const [sidebarOpen, setSidebarOpen] = useState(() => !narrow());
   const [dialog, setDialog] = useState(false);
   const [runsKey, setRunsKey] = useState(0);
 
@@ -73,6 +74,7 @@ export default function App() {
   }, [documentId, runs, runsLoading, jobId]);
 
   function openDoc(id) {
+    if (narrow()) setSidebarOpen(false);
     if (id === documentId) return;
     setDocumentId(id); setJobId(''); setSource(null); setReaderPage(1); setSection('overview');
     if (view === 'compare') setView('results');
@@ -102,6 +104,7 @@ export default function App() {
         />
       )}
 
+      {sidebarOpen && <div className="sidebar-scrim" onClick={() => setSidebarOpen(false)} aria-hidden="true" />}
       <main className="main">
         <header className="topbar">
           {!sidebarOpen && <IconButton icon="sidebar" label="Open sidebar" onClick={() => setSidebarOpen(true)} />}
@@ -123,13 +126,6 @@ export default function App() {
                 ))}
               </div>
               <div className="topbar-right">
-                <label className="run-select" title="Extraction run">
-                  <Icon name="sparkle" size={14} />
-                  <select value={jobId} onChange={e => { setJobId(e.target.value); setSource(null); }} disabled={!runs.length} aria-label="Extraction run">
-                    {!runs.length && <option value="">{runsLoading ? 'Loading runs…' : 'No runs yet'}</option>}
-                    {runs.map(r => <option key={r.job_id} value={r.job_id}>{modelName(r.model_id)} · {shortDate(r.completed_at)} · {r.evidence_count} evidence</option>)}
-                  </select>
-                </label>
                 <button type="button" className="btn-primary compact" onClick={() => setDialog(true)}>
                   <Icon name="play" size={12} /> Run
                 </button>
@@ -144,16 +140,19 @@ export default function App() {
           )}
 
           {!showLibrary && doc && view === 'results' && (
-            <>
-              {resultLoading && <div className="center-state"><span className="spinner" /> Loading extraction…</div>}
-              {resultError && <div className="center-state error">{resultError}</div>}
-              {!runsLoading && !runs.length && (
-                <NoRuns doc={doc} onRun={() => setDialog(true)} onRead={() => setView('reader')} />
-              )}
-              {result && (
-                <ResultsView doc={doc} result={result} section={section} onSection={setSection} source={source} onSource={setSource} />
-              )}
-            </>
+            !runsLoading && !runs.length ? (
+              <NoRuns doc={doc} onRun={() => setDialog(true)} onRead={() => setView('reader')} />
+            ) : (
+              <ResultsView
+                doc={doc}
+                runs={runs} runsLoading={runsLoading} run={run} jobId={jobId}
+                onRun={id => { setJobId(id); setSource(null); }}
+                onNewRun={() => setDialog(true)}
+                result={result} loading={resultLoading} error={resultError}
+                section={section} onSection={setSection}
+                source={source} onSource={setSource}
+              />
+            )
           )}
           {!showLibrary && doc && view === 'reader' && (
             <ReaderView doc={doc} result={result} page={readerPage} onPage={setReaderPage} />

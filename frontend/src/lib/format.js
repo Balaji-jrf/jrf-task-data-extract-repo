@@ -60,3 +60,36 @@ export function pageDensity(result) {
   (result?.themes || []).forEach(t => (t.page_refs || []).forEach(add));
   return counts;
 }
+
+/** "48s", "6m 12s", "1h 04m" */
+export function duration(seconds) {
+  const s = Math.round(Number(seconds));
+  if (!Number.isFinite(s) || s <= 0) return '';
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`;
+  return `${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}m`;
+}
+
+/** Run duration from a results row: explicit seconds, else started→completed. */
+export function runDuration(run) {
+  if (run?.duration_seconds) return duration(run.duration_seconds);
+  const a = Date.parse(run?.started_at || ''), b = Date.parse(run?.completed_at || '');
+  return a && b && b > a ? duration((b - a) / 1000) : '';
+}
+
+export function shortTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+}
+
+/** Model family used to group runs: "Nova Lite", "Claude Haiku 4.5" … */
+export const modelKey = run => modelName(run?.model_id);
+
+/** 12,400 → "12.4k" */
+export function compact(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v)) return '';
+  return v >= 1000 ? `${(v / 1000).toFixed(v >= 10000 ? 0 : 1)}k` : String(v);
+}
