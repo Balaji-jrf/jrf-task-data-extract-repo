@@ -358,7 +358,7 @@ function ReferencePanel({ documentId, reference, onReference, page, onPage, them
     <div className="review-panel">
       <div className="review-missing">
         <h4>Step 1: your own answers, before seeing any AI output</h4>
-        <p className="muted small">Read the page on the left and note the evidence, events, people and places, and relationships that matter for the 18 themes. No AI output is shown here, so this list is an independent reference. Each run's recall is measured against it.</p>
+        <p className="muted small">Read the page on the left and note the evidence, events, people and places, and relationships that matter for the 18 themes. No AI output is shown here, so this list is an independent reference. Each run's recall is measured against it. Finish it before step 2: items added after you first save a run review don't count toward recall.</p>
         <div className="ref-form">
           <select value={form.section} onChange={e => setForm(f => ({ ...f, section: e.target.value }))} aria-label="Kind of item">
             {SECTIONS.map(s => <option key={s.id} value={s.id}>{s.label}</option>)}

@@ -120,6 +120,15 @@ class HumanMetricTests(unittest.TestCase):
         review["reference_total"] = 5  # one reference item not yet marked
         self.assertIsNone(ev.human_metrics(review, RESULT)["recall"])
 
+    def test_reference_items_added_after_first_review_are_left_out(self):
+        old = {"items": [{"id": "R001", "added_at": "2026-12-16T10:00:00+00:00"}], "first_review_at": "2026-12-16T11:00:00+00:00"}
+        new = ev.stamp_reference({"items": [{"id": "R001"}, {"id": "R002"}]}, old, "2026-12-16T12:00:00+00:00")
+        self.assertEqual(new["items"][0]["added_at"], "2026-12-16T10:00:00+00:00")
+        self.assertEqual(ev.blind_reference_ids(new), ["R001"])
+
+    def test_empty_reviews_are_not_counted(self):
+        self.assertIsNone(ev.combine_human([{"reviewed": 0, "ratings": {}}]))
+
     def test_combine_reviewers(self):
         a = {"precision": 0.8, "recall": 0.6, "f1": 0.69, "ratings": {"accuracy": 4}, "reviewed": 10, "missing": 2, "errors": {"wrong_date": 1}}
         b = {"precision": 0.6, "recall": 0.4, "f1": 0.48, "ratings": {"accuracy": 2}, "reviewed": 5, "missing": 1, "errors": {"wrong_date": 2}}
@@ -179,6 +188,8 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(json.loads(r["body"])["reference"]["items"][0]["id"], "R001")
         self.assertIn("jrf-task/evaluation/references/d1/soumya.json", self.store)
 
+        r = processor.lambda_handler(_event("POST", "/api/extraction/evaluation/d1/j1/judge", {}, token=None), None)
+        self.assertEqual(r["statusCode"], 401)
         r = processor.lambda_handler(_event("POST", "/api/extraction/evaluation/d1/j1/judge", {}), None)
         self.assertEqual(r["statusCode"], 202)
         self.assertTrue(self.mocks[5].invoke.called)

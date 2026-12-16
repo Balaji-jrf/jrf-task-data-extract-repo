@@ -662,6 +662,8 @@ def _evaluation_route(method: str, raw_path: str, event: dict):
             if method == "GET":
                 return _resp(200, {"judge": _s3_json(key)})
             if method == "POST":
+                if not _signed_in_user(_auth_token(event)):
+                    return _resp(401, {"detail": "Sign in to the BREATHE app to run the AI check."})
                 body = _parse_body(event) or {}
                 judge_model = (body.get("judge_model") or "").strip() or None
                 if judge_model:
@@ -681,8 +683,9 @@ def _evaluation_route(method: str, raw_path: str, event: dict):
             if method == "GET":
                 return _resp(200, {"reference": _s3_json(key), "reviewer": reviewer})
             if method == "POST":
-                ref = ev.clean_reference(_parse_body(event) or {})
-                ref.update({"reviewer": reviewer, "document_id": document_id, "updated_at": ev._now()})
+                now = ev._now()
+                ref = ev.stamp_reference(ev.clean_reference(_parse_body(event) or {}), _s3_json(key), now)
+                ref.update({"reviewer": reviewer, "document_id": document_id, "updated_at": now})
                 _put_json(key, ref)
                 return _resp(200, {"reference": ref})
         if len(parts) == 3 and parts[2] == "reviews":
@@ -705,8 +708,14 @@ def _evaluation_route(method: str, raw_path: str, event: dict):
                 if not result:
                     return _resp(404, {"detail": "Run not found"})
                 review = ev.clean_review(body)
-                reference = _s3_json(f"{ev.EVAL_PREFIX}/references/{document_id}/{reviewer}.json") or {}
-                review["reference_total"] = len(reference.get("items") or [])
+                ref_key = f"{ev.EVAL_PREFIX}/references/{document_id}/{reviewer}.json"
+                reference = _s3_json(ref_key) or {}
+                if reference and not reference.get("first_review_at"):
+                    reference["first_review_at"] = ev._now()  # items added after this saw AI output
+                    _put_json(ref_key, reference)
+                blind_ids = set(ev.blind_reference_ids(reference))
+                review["reference_found"] = {k: v for k, v in review["reference_found"].items() if k in blind_ids}
+                review["reference_total"] = len(blind_ids)
                 review.update({"reviewer": reviewer, "document_id": document_id, "job_id": job_id,
                                "model_id": result.get("model_id"), "updated_at": ev._now()})
                 review["metrics"] = ev.human_metrics(review, result)

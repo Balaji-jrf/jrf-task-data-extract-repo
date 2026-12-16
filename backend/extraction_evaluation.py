@@ -309,6 +309,25 @@ def clean_reference(body: dict) -> dict:
     return {"items": items, "pages_done": sorted(set(pages)), "notes": str(body.get("notes") or "")[:4000]}
 
 
+def blind_reference_ids(reference: dict) -> list[str]:
+    """Reference items written before the historian first reviewed any AI run of the
+    document. Items added later may have been prompted by AI output, so recall leaves them out."""
+    cutoff = reference.get("first_review_at")
+    return [it["id"] for it in reference.get("items") or []
+            if not cutoff or not it.get("added_at") or it["added_at"] <= cutoff]
+
+
+def stamp_reference(new: dict, old: dict | None, now: str) -> dict:
+    """Keep when each reference item was first added."""
+    before = {it["id"]: it for it in (old or {}).get("items") or []}
+    for it in new["items"]:
+        prev = before.get(it["id"])
+        it["added_at"] = prev.get("added_at") if prev and prev.get("added_at") else now
+    new["first_review_at"] = (old or {}).get("first_review_at")
+    new["created_at"] = (old or {}).get("created_at") or now
+    return new
+
+
 def human_metrics(review: dict, result: dict | None = None) -> dict:
     """Precision, recall, F1 and more from one review.
 
@@ -381,7 +400,8 @@ def human_metrics(review: dict, result: dict | None = None) -> dict:
 
 
 def combine_human(metric_list: list[dict]) -> dict | None:
-    """Average several reviewers' numbers for one run."""
+    """Average several reviewers' numbers for one run (empty reviews are skipped)."""
+    metric_list = [m for m in metric_list if (m.get("reviewed") or 0) > 0 or m.get("ratings")]
     if not metric_list:
         return None
     keys = ("precision", "recall", "f1", "chronology_accuracy", "hallucination_rate", "rating_mean", "coverage")
