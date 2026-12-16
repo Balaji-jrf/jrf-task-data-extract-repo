@@ -126,9 +126,18 @@ export async function fetchJudge(document_id, job_id) {
   return data.judge || null;
 }
 
-export async function fetchReviews(document_id, job_id, reviewer) {
-  const qs = reviewer ? `?reviewer=${encodeURIComponent(reviewer)}` : '';
-  return _get(`/api/extraction/evaluation/${encodeURIComponent(document_id)}/${encodeURIComponent(job_id)}/reviews${qs}`);
+// The reviewer is the signed-in BREATHE user; the server reads it from the token.
+export async function fetchReviews(document_id, job_id) {
+  return _get(`/api/extraction/evaluation/${encodeURIComponent(document_id)}/${encodeURIComponent(job_id)}/reviews`);
+}
+
+export async function fetchReference(document_id) {
+  return _get(`/api/extraction/evaluation/${encodeURIComponent(document_id)}/reference`);
+}
+
+export async function saveReference(document_id, reference) {
+  const data = await _post(`/api/extraction/evaluation/${encodeURIComponent(document_id)}/reference`, reference);
+  return data.reference;
 }
 
 export async function saveReview(document_id, job_id, review) {

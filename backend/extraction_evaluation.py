@@ -33,7 +33,7 @@ from extraction_pipeline import converse, parse_json, salvage_json
 _LOG = logging.getLogger(__name__)
 
 EVAL_PREFIX = "jrf-task/evaluation"
-METRICS_VERSION = 2
+METRICS_VERSION = 3
 SECTIONS = ("evidence", "entities", "relationships", "events", "governance")
 REVIEW_SECTIONS = ("evidence", "events", "entities", "relationships")
 RATING_KEYS = ("accuracy", "interpretation", "completeness", "evidence_support")
@@ -83,7 +83,15 @@ def run_metrics(result: dict, summary: dict | None = None) -> dict:
     duration = float(duration) if duration not in (None, "") else None
     cost = estimate_cost(model_id, in_tok, out_tok)
     chunks = int(q.get("chunks") or result.get("chunk_count") or 0)
+    if q:
+        status = "ok" if q.get("reliable", True) else "unreliable"
+    else:
+        # Runs made before answers were checked: no record of failed parts. Mark the
+        # ones that were mostly cut off as unreliable; the rest as unknown.
+        truncated = int((result.get("chunking") or {}).get("truncated_chunks") or 0)
+        status = "unreliable" if chunks and truncated / chunks > 0.5 else "unknown"
     return {
+        "run_status": status,
         "version": METRICS_VERSION,
         "job_id": summary.get("job_id") or result.get("job_id"),
         "document_id": summary.get("document_id") or result.get("document_id"),
@@ -111,7 +119,7 @@ def run_metrics(result: dict, summary: dict | None = None) -> dict:
         "chunks": chunks,
         "chunks_failed": int(q.get("chunks_failed", 0) or 0),
         "chunks_recovered": int(q.get("chunks_recovered", 0) or 0),
-        "reliable": bool(q.get("reliable", True)),
+        "reliable": status == "ok",
         "mean_confidence": round(sum(conf) / len(conf), 3) if conf else None,
         "duration_seconds": duration,
         "seconds_per_page": round(duration / pages, 2) if duration and pages else None,
@@ -274,7 +282,31 @@ def clean_review(body: dict) -> dict:
                         "theme_id": str(m.get("theme_id") or "")[:20]})
     return {"ratings": ratings, "items": items, "missing": missing,
             "notes": str(body.get("notes") or "")[:4000], "blind": bool(body.get("blind", True)),
+            "complete": bool(body.get("complete", False)),
+            "reference_found": {re.sub(r"[^A-Za-z0-9_-]", "", str(k))[:40]: v
+                                for k, v in (body.get("reference_found") or {}).items()
+                                if v in ("yes", "partial", "no")},
             "seconds_spent": int(body.get("seconds_spent") or 0) if str(body.get("seconds_spent") or "0").isdigit() else 0}
+
+
+def clean_reference(body: dict) -> dict:
+    """The historian's own answers for a document, written before seeing any AI output."""
+    items = []
+    for i, m in enumerate((body.get("items") or [])[:500]):
+        if not isinstance(m, dict) or str(m.get("section")) not in REVIEW_SECTIONS or not str(m.get("text") or "").strip():
+            continue
+        try:
+            page = int(m.get("page") or 0) or None
+        except (TypeError, ValueError):
+            page = None
+        rid = re.sub(r"[^A-Za-z0-9_-]", "", str(m.get("id") or ""))[:40] or f"R{i + 1:03d}"
+        items.append({"id": rid, "section": m["section"], "text": str(m["text"]).strip()[:1000], "page": page,
+                      "theme_id": str(m.get("theme_id") or "")[:20]})
+    pages = []
+    for p in (body.get("pages_done") or [])[:2000]:
+        if str(p).isdigit():
+            pages.append(int(p))
+    return {"items": items, "pages_done": sorted(set(pages)), "notes": str(body.get("notes") or "")[:4000]}
 
 
 def human_metrics(review: dict, result: dict | None = None) -> dict:
@@ -317,11 +349,28 @@ def human_metrics(review: dict, result: dict | None = None) -> dict:
     tot = prf(sum(v["correct"] for v in by.values()), sum(v["partial"] for v in by.values()),
               sum(v["wrong"] for v in by.values()), len(missing))
     reviewed_total = tot["reviewed"]
+    complete = bool(review.get("complete"))
+    if not complete:
+        # Recall needs the full list of what was missed: only a finished review has it.
+        for d in [tot, *sections.values()]:
+            d["recall"] = d["f1"] = None
     total_items = sum(len((result or {}).get(s if s != "governance" else "governance_matrix") or []) for s in REVIEW_SECTIONS) if result else None
+    # Recall against the historian's independent reference, once every reference item is marked.
+    found = review.get("reference_found") or {}
+    ref_total = int(review.get("reference_total") or 0)
+    ref_recall = None
+    if ref_total and len(found) >= ref_total:
+        ref_recall = round(sum(1 if v == "yes" else 0.5 if v == "partial" else 0 for v in found.values()) / len(found), 4)
+        tot["recall"] = ref_recall
+        p = tot["precision"]
+        tot["f1"] = round(2 * p * ref_recall / (p + ref_recall), 4) if p is not None and (p + ref_recall) else (0.0 if p is not None else None)
     ratings = review.get("ratings") or {}
     return {
+        "recall_source": "reference" if ref_recall is not None else ("missed_items" if complete else None),
+        "reference_items": ref_total,
         **{k: tot[k] for k in ("reviewed", "correct", "partial", "wrong", "missing", "precision", "recall", "f1")},
         "sections": sections,
+        "complete": complete,
         "chronology_accuracy": round(events_date_ok / events_reviewed, 4) if events_reviewed else None,
         "hallucination_rate": round(errors.get("not_in_document", 0) / reviewed_total, 4) if reviewed_total else None,
         "errors": errors,

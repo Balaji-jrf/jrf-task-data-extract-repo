@@ -577,7 +577,7 @@ def _human_for(document_id: str, job_id: str, review_keys: list[str] | None = No
 
 def _evaluation_table(document_id: str | None = None) -> dict:
     summaries = [_plain(x) for x in _all_results(document_id)]
-    with ThreadPoolExecutor(max_workers=16) as pool:
+    with ThreadPoolExecutor(max_workers=8) as pool:
         metrics = list(pool.map(_run_metrics_cached, summaries))
     judge_keys = set(_list_keys(f"{ev.EVAL_PREFIX}/judge/"))
     review_prefix = f"{ev.EVAL_PREFIX}/reviews/" + (f"{document_id}/" if document_id else "")
@@ -594,7 +594,7 @@ def _evaluation_table(document_id: str | None = None) -> dict:
         runs.append({
             **{k: v for k, v in m.items() if not k.startswith("_")},
             "job_id": job_id, "document_id": doc_id, "doc_name": summary.get("doc_name") or m.get("doc_name"),
-            "run_status": summary.get("run_status") or ("ok" if m.get("reliable") else "unreliable"),
+            "run_status": "unreliable" if summary.get("run_status") == "unreliable" else m.get("run_status", "unknown"),
             "blind_label": ev.blind_label(job_id, doc_id),
             "judge": {k: v for k, v in (judge or {}).items() if k != "items"} or None,
             "human": ev.combine_human(humans),
@@ -602,17 +602,15 @@ def _evaluation_table(document_id: str | None = None) -> dict:
         })
 
     # Consistency: repeated runs of one model on one document, same theme set.
-    groups: dict[tuple, list] = {}
+    def group_key(m):
+        return f"{m.get('document_id')}|{m.get('model_id')}|{m.get('theme_source')}|{m.get('theme_count')}"
+    groups: dict[str, list] = {}
     for m in metrics:
-        if m:
-            groups.setdefault((m.get("document_id"), m.get("model_id"), m.get("theme_source"), m.get("theme_count")), []).append(m)
-    cons = {}
-    for (doc_id, model_id, _src, _n), ms in groups.items():
-        c = ev.consistency([_signature_sets(x) for x in ms])
-        if c:
-            cons[f"{doc_id}|{model_id}"] = c
+        if m and m.get("run_status") == "ok":
+            groups.setdefault(group_key(m), []).append(m)
+    cons = {k: ev.consistency([_signature_sets(x) for x in ms]) for k, ms in groups.items()}
     for r in runs:
-        r["consistency"] = cons.get(f"{r['document_id']}|{r['model_id']}")
+        r["consistency"] = cons.get(group_key(r)) if r.get("run_status") == "ok" else None
     return {"document_id": document_id, "runs": runs, "count": len(runs),
             "models": [{"model_id": k, "label": v.get("label"), "price_in": v.get("price_in"),
                         "price_out": v.get("price_out")} for k, v in ev.MODEL_REGISTRY.items()]}
@@ -633,6 +631,18 @@ def _run_judge(event: dict) -> None:
         LOGGER.exception("Judge failed for %s", job_id)
         _put_json(key, {"job_id": job_id, "document_id": document_id, "status": "failed",
                         "error": str(exc)[:300], "judged_at": ev._now()})
+
+
+def _signed_in_user(token: str | None) -> str | None:
+    """Username for a BREATHE token, checked with the main app's GET /auth/me."""
+    if not token:
+        return None
+    req = urllib.request.Request(f"{OCR_API_BASE}/auth/me", headers={"Authorization": f"Bearer {token}"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return (json.loads(resp.read()).get("username") or "").strip() or None
+    except Exception:  # noqa: BLE001  (401, network)
+        return None
 
 
 def _evaluation_route(method: str, raw_path: str, event: dict):
@@ -661,23 +671,42 @@ def _evaluation_route(method: str, raw_path: str, event: dict):
                                      Payload=json.dumps({"eval_judge": True, "document_id": document_id,
                                                          "job_id": job_id, "judge_model": judge_model}).encode())
                 return _resp(202, {"judge": {"status": "running", "job_id": job_id}})
+        if len(parts) == 2 and parts[1] == "reference":
+            document_id = parts[0]
+            account = _signed_in_user(_auth_token(event))
+            if not account:
+                return _resp(401, {"detail": "Sign in to the BREATHE app to use the reference."})
+            reviewer = ev.clean_reviewer(account)
+            key = f"{ev.EVAL_PREFIX}/references/{document_id}/{reviewer}.json"
+            if method == "GET":
+                return _resp(200, {"reference": _s3_json(key), "reviewer": reviewer})
+            if method == "POST":
+                ref = ev.clean_reference(_parse_body(event) or {})
+                ref.update({"reviewer": reviewer, "document_id": document_id, "updated_at": ev._now()})
+                _put_json(key, ref)
+                return _resp(200, {"reference": ref})
         if len(parts) == 3 and parts[2] == "reviews":
             document_id, job_id = parts[0], parts[1]
             prefix = f"{ev.EVAL_PREFIX}/reviews/{document_id}/{job_id}/"
             if method == "GET":
-                qs = event.get("queryStringParameters") or {}
-                reviewer = ev.clean_reviewer(qs.get("reviewer")) if qs.get("reviewer") else None
+                account = _signed_in_user(_auth_token(event))
+                reviewer = ev.clean_reviewer(account) if account else None
                 reviews = [r for r in (_s3_json(k) for k in _list_keys(prefix)) if r]
                 mine = next((r for r in reviews if reviewer and r.get("reviewer") == reviewer), None)
                 return _resp(200, {"reviews": [{k: v for k, v in r.items() if k in ("reviewer", "updated_at", "metrics")}
-                                               for r in reviews], "mine": mine})
+                                               for r in reviews], "mine": mine, "reviewer": reviewer})
             if method == "POST":
                 body = _parse_body(event) or {}
-                reviewer = ev.clean_reviewer(body.get("reviewer"))
+                account = _signed_in_user(_auth_token(event))
+                if not account:
+                    return _resp(401, {"detail": "Sign in to the BREATHE app to save a review."})
+                reviewer = ev.clean_reviewer(account)
                 result = _load_result_from_s3(document_id, job_id)
                 if not result:
                     return _resp(404, {"detail": "Run not found"})
                 review = ev.clean_review(body)
+                reference = _s3_json(f"{ev.EVAL_PREFIX}/references/{document_id}/{reviewer}.json") or {}
+                review["reference_total"] = len(reference.get("items") or [])
                 review.update({"reviewer": reviewer, "document_id": document_id, "job_id": job_id,
                                "model_id": result.get("model_id"), "updated_at": ev._now()})
                 review["metrics"] = ev.human_metrics(review, result)

@@ -4,8 +4,8 @@
  */
 export const METRICS = [
   // Measured on every run, no reference needed
-  { id: 'grounding_rate', label: 'Evidence accuracy', group: 'auto', needs: 'Nothing extra', unit: '%',
-    text: 'Share of the quotations the model proposed that were really found on the cited page. Items that fail are dropped before you see them.' },
+  { id: 'grounding_rate', label: 'Checks passed', group: 'auto', needs: 'Nothing extra', unit: '%',
+    text: 'Share of the items the model proposed that passed our automatic checks: the quotation was found in the page text, the theme is one of the 18, and the model was confident enough. Failed items are dropped before you see them.' },
   { id: 'theme_coverage', label: 'Theme coverage', group: 'auto', needs: 'Nothing extra', unit: '%',
     text: 'How many of the 18 research themes got at least one piece of evidence. A low number can mean the model missed things, or that the document is not about those themes.' },
   { id: 'evidence', label: 'Evidence kept', group: 'auto', needs: 'Nothing extra',
@@ -27,7 +27,7 @@ export const METRICS = [
   { id: 'precision', label: 'Precision', group: 'human', needs: 'Historian review', unit: '%',
     text: 'Of the items the historian checked, how many were correct. Partly correct counts half.' },
   { id: 'recall', label: 'Recall', group: 'human', needs: 'Historian review', unit: '%',
-    text: 'Of everything that should have been found, how much the model found. The historian adds the items the model missed.' },
+    text: 'Of everything that should have been found, how much the model found. Measured against the historian\'s own reference, written before seeing any AI output, or else from the items she adds as missed once a run is fully checked.' },
   { id: 'f1', label: 'F1 score', group: 'human', needs: 'Historian review', unit: '%',
     text: 'One number that balances precision and recall. High only when the model is both correct and complete.' },
   { id: 'chronology_accuracy', label: 'Chronology accuracy', group: 'human', needs: 'Historian review', unit: '%',

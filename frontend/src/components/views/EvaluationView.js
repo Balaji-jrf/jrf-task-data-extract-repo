@@ -102,8 +102,6 @@ export default function EvaluationView({ docs, documentId, reviewer, onReviewer 
           runs={runs}
           target={reviewTarget}
           onTarget={setReviewTarget}
-          reviewer={reviewer}
-          onReviewer={onReviewer}
           onSaved={load}
         />
       )}
@@ -116,7 +114,7 @@ export default function EvaluationView({ docs, documentId, reviewer, onReviewer 
 
 function byModel(runs) {
   const groups = {};
-  runs.filter(r => r.run_status !== 'unreliable').forEach(r => { (groups[r.model_id] ||= []).push(r); });
+  runs.filter(r => r.run_status === 'ok').forEach(r => { (groups[r.model_id] ||= []).push(r); });
   return Object.entries(groups).map(([modelId, rs]) => {
     const done = rs.filter(r => r.judge?.status === 'done');
     const human = rs.filter(r => r.human);
@@ -154,7 +152,7 @@ function Th({ id, children }) {
 
 function Results({ runs, onJudge, onReview }) {
   const models = useMemo(() => byModel(runs), [runs]);
-  const unreliable = runs.filter(r => r.run_status === 'unreliable').length;
+  const unreliable = runs.filter(r => r.run_status !== 'ok').length;
   if (!runs.length) {
     return (
       <div className="eval-empty">
@@ -168,7 +166,7 @@ function Results({ runs, onJudge, onReview }) {
       <section className="eval-card">
         <header>
           <h2>Models at a glance</h2>
-          <p>Averages over {runs.length - unreliable} run{runs.length - unreliable === 1 ? '' : 's'}{unreliable ? ` (${unreliable} unreliable run${unreliable > 1 ? 's' : ''} left out)` : ''}. Hover a column name to see what it means. Brackets show the lowest and highest of repeated runs: models vary from run to run, so compare averages over 3 runs.</p>
+          <p>Averages over {runs.length - unreliable} run{runs.length - unreliable === 1 ? '' : 's'}{unreliable ? ` (${unreliable} unreliable or unchecked older run${unreliable > 1 ? 's' : ''} left out)` : ''}. Hover a column name to see what it means. Brackets show the lowest and highest of repeated runs: models vary from run to run, so compare averages over 3 runs.</p>
         </header>
         <div className="table-scroll">
           <table className="eval-table">
@@ -205,11 +203,11 @@ function Results({ runs, onJudge, onReview }) {
             </tbody>
           </table>
         </div>
-        <p className="eval-foot">Evidence accuracy and coverage come from every run. Faithfulness needs “Run AI check” on a run. Precision, recall and F1 need the historian's review. Cost is an estimate from AWS list prices.</p>
+        <p className="eval-foot">Checks passed and coverage come from every run. Faithfulness needs “Run AI check” on a run. Precision, recall and F1 need the historian's review. Cost is an estimate from AWS list prices.</p>
       </section>
 
       <div className="eval-charts">
-        <BarCard title="Evidence accuracy" metric="grounding_rate" models={models} format={pct} max={1} />
+        <BarCard title="Checks passed" metric="grounding_rate" models={models} format={pct} max={1} />
         <BarCard title="Faithfulness (AI check)" metric="faithfulness" models={models} format={pct} max={1} />
         <BarCard title="Time per page" metric="seconds_per_page" models={models} format={secs} lowerIsBetter />
         <BarCard title="Cost per page" metric="cost_per_page_usd" models={models} format={usd} lowerIsBetter help="cost_usd" />
@@ -233,11 +231,13 @@ function Results({ runs, onJudge, onReview }) {
             </thead>
             <tbody>
               {runs.map(r => (
-                <tr key={r.job_id} className={r.run_status === 'unreliable' ? 'is-dim' : ''}>
+                <tr key={r.job_id} className={r.run_status !== 'ok' ? 'is-dim' : ''}>
                   <td className="doc-cell" title={r.doc_name}>{(r.doc_name || r.document_id || '').replace(/\.pdf$/i, '')}</td>
                   <td>{r.model_label || modelName(r.model_id)}</td>
                   <td className="muted">{shortDate(r.completed_at)}</td>
-                  <td>{r.run_status === 'unreliable' ? <span className="pill tone-red">Unreliable</span> : <span className="pill tone-green">OK</span>}</td>
+                  <td>{r.run_status === 'unreliable' ? <span className="pill tone-red">Unreliable</span>
+                    : r.run_status === 'unknown' ? <span className="pill tone-grey" title="Made before answers were checked; left out of averages">Older run</span>
+                      : <span className="pill tone-green">OK</span>}</td>
                   <td>{r.counts?.evidence ?? '–'}</td>
                   <td><Score v={r.grounding_rate} empty="older run" /></td>
                   <td>{r.judge?.status === 'running' ? <span className="muted">checking…</span>
@@ -296,7 +296,7 @@ function ThemeHeatmap({ runs, models }) {
   const { themes, cells, peak } = useMemo(() => {
     const names = {};
     const sums = {};
-    runs.filter(r => r.run_status !== 'unreliable').forEach(r => {
+    runs.filter(r => r.run_status === 'ok').forEach(r => {
       Object.assign(names, r.theme_names || {});
       Object.entries(r.theme_evidence || {}).forEach(([tid, n]) => {
         const key = `${r.model_id}|${tid}`;

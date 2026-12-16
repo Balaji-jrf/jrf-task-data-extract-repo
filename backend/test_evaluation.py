@@ -81,6 +81,7 @@ class HumanMetricTests(unittest.TestCase):
                       "evidence:E0003": {"verdict": "partial"}, "evidence:E0004": {"verdict": "wrong", "error": "not_in_document"},
                       "events:EV0001": {"verdict": "wrong", "error": "wrong_date"}, "bogus:1": {"verdict": "correct"}},
             "missing": [{"section": "evidence", "text": "missed fact", "page": 3}, {"section": "nope", "text": "x"}],
+            "complete": True,
         })
         self.assertEqual(review["ratings"], {"accuracy": 4, "interpretation": 3})  # 9 is out of range
         self.assertEqual(len(review["items"]), 5)
@@ -92,6 +93,32 @@ class HumanMetricTests(unittest.TestCase):
         self.assertEqual(m["chronology_accuracy"], 0.0)
         self.assertEqual(m["hallucination_rate"], 0.2)
         self.assertEqual(m["rating_mean"], 3.5)
+
+    def test_recall_hidden_until_review_is_complete(self):
+        review = ev.clean_review({"items": {"evidence:E0001": {"verdict": "correct"}, "evidence:E0002": {"verdict": "wrong"}}})
+        m = ev.human_metrics(review, RESULT)
+        self.assertEqual(m["precision"], 0.5)
+        self.assertIsNone(m["recall"])
+        self.assertIsNone(m["f1"])
+
+    def test_old_cut_off_run_is_unreliable(self):
+        old = {k: v for k, v in RESULT.items() if k != "quality"}
+        old["chunking"] = {"truncated_chunks": 9}
+        old["chunk_count"] = 9
+        self.assertEqual(ev.run_metrics(old)["run_status"], "unreliable")
+        old["chunking"] = {"truncated_chunks": 0}
+        self.assertEqual(ev.run_metrics(old)["run_status"], "unknown")
+
+    def test_recall_from_independent_reference(self):
+        review = ev.clean_review({"items": {"evidence:E0001": {"verdict": "correct"}, "evidence:E0002": {"verdict": "correct"}},
+                                  "reference_found": {"R001": "yes", "R002": "no", "R003": "partial", "R004": "no"}})
+        review["reference_total"] = 4
+        m = ev.human_metrics(review, RESULT)
+        self.assertEqual(m["recall"], 0.375)
+        self.assertEqual(m["recall_source"], "reference")
+        self.assertEqual(m["f1"], round(2 * 1.0 * 0.375 / 1.375, 4))
+        review["reference_total"] = 5  # one reference item not yet marked
+        self.assertIsNone(ev.human_metrics(review, RESULT)["recall"])
 
     def test_combine_reviewers(self):
         a = {"precision": 0.8, "recall": 0.6, "f1": 0.69, "ratings": {"accuracy": 4}, "reviewed": 10, "missing": 2, "errors": {"wrong_date": 1}}
@@ -106,8 +133,9 @@ class HumanMetricTests(unittest.TestCase):
         self.assertTrue(ev.blind_label("j1", "d1").startswith("Output "))
 
 
-def _event(method, path, body=None, qs=None):
+def _event(method, path, body=None, qs=None, token="good"):
     return {"requestContext": {"http": {"method": method}}, "rawPath": "/prod" + path,
+            "headers": {"authorization": f"Bearer {token}"} if token else {},
             "body": json.dumps(body) if body is not None else None, "queryStringParameters": qs}
 
 
@@ -123,6 +151,7 @@ class RouteTests(unittest.TestCase):
             patch.object(processor, "_all_results", return_value=[self.summary]),
             patch.object(processor, "_load_result_from_s3", return_value=RESULT),
             patch.object(processor, "lambda_client"),
+            patch.object(processor, "_signed_in_user", side_effect=lambda t: "soumya" if t == "good" else None),
         ]
         self.mocks = [p.start() for p in patches]
         self.addCleanup(patch.stopall)
@@ -135,14 +164,20 @@ class RouteTests(unittest.TestCase):
         self.assertIsNone(body["runs"][0]["human"])
         self.assertTrue(any(k.startswith("jrf-task/evaluation/metrics/j1") for k in self.store))  # cached
 
-        r = processor.lambda_handler(_event("POST", "/api/extraction/evaluation/d1/j1/reviews", {
-            "reviewer": "Soumya R", "ratings": {"accuracy": 5},
-            "items": {"evidence:E0001": {"verdict": "correct"}}}), None)
+        review = {"reviewer": "Someone Else", "ratings": {"accuracy": 5}, "items": {"evidence:E0001": {"verdict": "correct"}}}
+        r = processor.lambda_handler(_event("POST", "/api/extraction/evaluation/d1/j1/reviews", review, token=None), None)
+        self.assertEqual(r["statusCode"], 401)  # must be signed in
+        r = processor.lambda_handler(_event("POST", "/api/extraction/evaluation/d1/j1/reviews", review), None)
         self.assertEqual(r["statusCode"], 200)
-        self.assertIn("jrf-task/evaluation/reviews/d1/j1/Soumya-R.json", self.store)
+        self.assertIn("jrf-task/evaluation/reviews/d1/j1/soumya.json", self.store)  # name from the sign-in, not the body
 
-        r = processor.lambda_handler(_event("GET", "/api/extraction/evaluation/d1/j1/reviews", qs={"reviewer": "Soumya R"}), None)
+        r = processor.lambda_handler(_event("GET", "/api/extraction/evaluation/d1/j1/reviews"), None)
         self.assertEqual(json.loads(r["body"])["mine"]["ratings"], {"accuracy": 5})
+
+        r = processor.lambda_handler(_event("POST", "/api/extraction/evaluation/d1/reference", {
+            "items": [{"section": "evidence", "text": "Tank repairs funded by the Durbar", "page": 4}]}), None)
+        self.assertEqual(json.loads(r["body"])["reference"]["items"][0]["id"], "R001")
+        self.assertIn("jrf-task/evaluation/references/d1/soumya.json", self.store)
 
         r = processor.lambda_handler(_event("POST", "/api/extraction/evaluation/d1/j1/judge", {}), None)
         self.assertEqual(r["statusCode"], 202)
