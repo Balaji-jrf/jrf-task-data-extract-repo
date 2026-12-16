@@ -57,6 +57,8 @@ Base URL: `https://o0dqnexpsg.execute-api.ap-southeast-2.amazonaws.com/prod`
 | GET | `/api/extraction/results/{document_id}/{job_id}` | retrieval | Full result JSON |
 | GET | `/api/extraction/compare/{document_id}?jobs=a,b` | retrieval | Up to 6 runs side by side, keyed by job |
 | POST | `/api/extraction/chat` | processor | Q&A over 1–4 documents: `{question, model_id, document_id[, job_id]}` or `{documents:[{document_id, job_id?}]}` |
+| GET | `/api/extraction/evaluation` | processor | Every run with evaluation metrics (see [EVALUATION.md](./EVALUATION.md)) |
+| GET, POST | `/api/extraction/evaluation/{proxy+}` | processor | Per-document metrics, AI judge, historian reference and reviews; saving needs a BREATHE token |
 | GET | `/api/database/taxonomy` | main app | Read by the UI for `settings.document_tags` |
 
 API Gateway routes are explicit: a new path returns `404 {"message":"Not Found"}`
@@ -67,7 +69,8 @@ until a route is added. CORS on the API allows the two skillrouteai.com origins.
 `document_id, job_id, model_id, s3_key, doc_name, doc_tag, started_at, completed_at,
 duration_seconds, chunk_count, chunker, theme_source, input_tokens, output_tokens,
 total_pages, evidence_count, entity_count, relationship_count, event_count,
-governance_count, themes_found, table_evidence_count`.
+governance_count, themes_found, table_evidence_count, run_status, chunks_failed,
+chunks_recovered`.
 Rows written before v2 have no duration or token fields; the UI shows what is there.
 
 ## S3 layout
@@ -79,13 +82,20 @@ jrf-task-ocr-931092012939-ap-southeast-2/
     ├── {document_id}/{model}/{job_id}.json       full result
     ├── {document_id}/pages-layout-v2.json        cached page index used by Q&A
     └── _state/{job_id}.json                      worker checkpoint, deleted on completion
+└── jrf-task/evaluation/
+    ├── metrics/{job_id}.json                     cached run metrics
+    ├── judge/{job_id}.json                       AI judge verdicts
+    ├── references/{document_id}/{reviewer}.json  historian's own answers
+    └── reviews/{document_id}/{job_id}/{reviewer}.json  historian's review of a run
 ```
 
 ## IAM (role `jrf-task-extraction-role`)
 
 From `deploy_infra.sh`: read/write on the Jobs and Results tables, S3 read/write
 under `jrf-task/extractions/*`, `bedrock:InvokeModel` on foundation models and
-inference profiles, `lambda:InvokeFunction` on itself. A fresh `deploy_infra.sh`
+inference profiles (including the US Claude profiles and
+`global.amazon.nova-2-lite-v1:0` with the region-less `amazon.nova-2-lite-v1:0`
+foundation model), `lambda:InvokeFunction` on itself. A fresh `deploy_infra.sh`
 already includes the v2 reads below.
 
 Added for v2 by `update_lambdas.sh` (inline policy `jrf-task-extraction-v2-reads`):
@@ -101,7 +111,7 @@ built-in theme list.
 | `JOBS_TABLE`, `RESULTS_TABLE` | `jrf-task-extraction-Jobs`, `-Results` | Tables |
 | `DOCUMENTS_TABLE` | `jrf-task-ocr-DocumentOCR` | OCR metadata |
 | `TAXONOMY_TABLE` | `jrf-task-data-EntityTaxonomy` | Theme source |
-| `THEME_SOURCE` | `builtin` | The 18 BREATHE research themes (T01-T18), fixed for the evaluation study. Set `dynamodb` to use the Entity Schema themes instead |
+| `THEME_SOURCE` | `builtin` (live: `dynamodb`) | `dynamodb` reads the 18 research themes T01-T18, with descriptions and keywords, from the Entity Schema table. `builtin` uses the same 18 names from code, without descriptions |
 | `S3_BUCKET` | shared bucket | |
 | `OCR_API_BASE_URL` | the API base URL | Fallback OCR fetch |
 | `MAX_CHUNK_CHARS` | `14000` | Chunk size |
@@ -123,8 +133,11 @@ Requires AWS CLI credentials with IAM and Lambda permissions.
 **First-time provisioning**: `./infra/deploy_infra.sh` creates the tables, role,
 Lambdas and routes. Review it before running against an account that already has them.
 
-**Frontend**: Amplify builds `frontend/` from branch `claude/project-thread-cusw5s`
-and serves https://data-extract.skillrouteai.com. Pushing to that branch deploys.
+**Frontend**: Amplify builds `frontend/` from `main` and serves
+https://data-extract.skillrouteai.com. Merging a pull request into `main` deploys.
+
+**New API routes** must be added to the API Gateway and the `prod` stage redeployed
+(the stage does not auto-deploy). `deploy_infra.sh` lists every route.
 
 **S3 CORS**: for pdf.js to load source PDFs with highlights, the bucket's CORS
 must allow `https://breathe-task1.skillrouteai.com` and
@@ -133,5 +146,6 @@ back to the browser's PDF iframe without highlights.
 
 ## Models
 
-Defined in `backend/extraction_models.py` (id, label, region or inference profile,
-token limits). Add a model there; no pipeline change is needed.
+Defined in `backend/extraction_models.py` (id, label, region, inference profile
+`invoke_id`, output limit, list prices). Add a model there; no pipeline change is
+needed. See [AI-AND-MODELS.md](./AI-AND-MODELS.md).
