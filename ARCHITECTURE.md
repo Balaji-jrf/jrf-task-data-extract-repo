@@ -133,8 +133,9 @@ Requires AWS CLI credentials with IAM and Lambda permissions.
 **First-time provisioning**: `./infra/deploy_infra.sh` creates the tables, role,
 Lambdas and routes. Review it before running against an account that already has them.
 
-**Frontend**: Amplify builds `frontend/` from `main` and serves
-https://data-extract.skillrouteai.com. Merging a pull request into `main` deploys.
+**Frontend**: the Amplify app `jrf-task-data-extract` (`dky6xgmkywjbd`) builds `frontend/`
+from `main`; https://data-extract.skillrouteai.com points to it through CloudFront. Merging
+a pull request into `main` deploys.
 
 **New API routes** must be added to the API Gateway and the `prod` stage redeployed
 (the stage does not auto-deploy). `deploy_infra.sh` lists every route.

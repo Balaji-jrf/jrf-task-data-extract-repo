@@ -57,6 +57,11 @@ asynchronously (`{"eval_judge": true, ...}`), so the page doesn't wait.
 
 For the paper, report how often the judge agrees with the historian on the same items.
 
+**Caveat:** Haiku runs are judged by Nova Pro and all other runs by Haiku, so the two groups
+are not marked by the same judge. Compare Haiku's scores with the others' with care. A judge
+that is not among the compared models would be fairer: Sonnet, once billing allows, or
+judging every run with both models.
+
 ## 3. Historian review
 
 The review needs a BREATHE sign-in. Open the tab through Knowledge Vault in the main app.
