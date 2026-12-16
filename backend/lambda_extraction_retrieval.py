@@ -5,7 +5,7 @@ Routes:
   GET /api/extraction/jobs/{job_id}                  → job status
   GET /api/extraction/results/{document_id}          → list results for a document
   GET /api/extraction/results/{document_id}/{job_id} → full result from S3
-  GET /api/extraction/compare/{document_id}          → side-by-side model comparison
+  GET /api/extraction/compare/{document_id}[?jobs=a,b] → compare runs (by job)
   GET /api/extraction/health                         → health check
 
 Environment variables:
@@ -75,48 +75,60 @@ def _get_full_result(s3_key: str) -> dict:
     return json.loads(obj["Body"].read())
 
 
-def _compare_results(document_id: str) -> dict:
+def _compare_results(document_id: str, job_ids: list[str] | None = None) -> dict:
+    """Compare up to 6 runs of one document. Runs are keyed by job_id, so two runs
+    of the same model stay separate (older versions overwrote each other)."""
     summaries = _list_results(document_id)
+    if job_ids:
+        wanted = [j for j in job_ids if j]
+        summaries = [s for s in summaries if s.get("job_id") in wanted]
+    summaries = summaries[:6]
     if len(summaries) < 2:
-        return {"document_id": document_id, "models": [], "comparison": None, "detail": "Need at least 2 model results to compare"}
+        return {"document_id": document_id, "runs": [], "models": [], "theme_comparison": [],
+                "detail": "Need at least 2 completed runs to compare"}
 
-    models_data = []
-    for summary in summaries[:4]:  # max 4 models
+    runs = []
+    for summary in summaries:
         try:
             full = _get_full_result(summary["s3_key"])
-            models_data.append({
-                "model_id": summary["model_id"],
-                "job_id": summary["job_id"],
-                "completed_at": summary.get("completed_at"),
-                "themes": full.get("themes", []),
-                "evidence_count": len(full.get("evidence", [])),
-                "entity_count": len(full.get("entities", [])),
-                "relationship_count": len(full.get("relationships", [])),
-            })
-        except Exception as e:
-            LOGGER.warning("Could not load result for job %s: %s", summary["job_id"], e)
+        except Exception as e:  # noqa: BLE001
+            LOGGER.warning("Could not load result for job %s: %s", summary.get("job_id"), e)
+            continue
+        runs.append({
+            "job_id": summary["job_id"],
+            "model_id": summary.get("model_id") or full.get("model_id"),
+            "completed_at": summary.get("completed_at"),
+            "duration_seconds": full.get("duration_seconds") or summary.get("duration_seconds"),
+            "chunker": (full.get("chunking") or {}).get("strategy") or summary.get("chunker") or "page-group-v1",
+            "theme_source": full.get("theme_source") or "builtin",
+            "usage": full.get("usage") or {},
+            "themes": full.get("themes", []),
+            "counts": {
+                "evidence": len(full.get("evidence", [])),
+                "entities": len(full.get("entities", [])),
+                "relationships": len(full.get("relationships", [])),
+                "events": len(full.get("events", [])),
+                "governance": len(full.get("governance_matrix", [])),
+                "table_evidence": sum(1 for e in full.get("evidence", []) if e.get("source_type") == "table"),
+            },
+        })
 
-    # Build theme comparison matrix
     theme_matrix: dict[str, dict] = {}
-    for md in models_data:
-        for theme in md["themes"]:
+    for run in runs:
+        for theme in run["themes"]:
             tid = theme["theme_id"]
-            if tid not in theme_matrix:
-                theme_matrix[tid] = {"theme_id": tid, "theme_name": theme.get("theme_name", ""), "models": {}}
-            theme_matrix[tid]["models"][md["model_id"]] = {
-                "status": theme["status"],
-                "summary": theme.get("summary", ""),
-            }
+            row = theme_matrix.setdefault(tid, {"theme_id": tid, "theme_name": theme.get("theme_name", ""), "runs": {}, "models": {}})
+            cell = {"status": theme["status"], "summary": theme.get("summary", ""),
+                    "evidence_count": theme.get("evidence_count"), "page_refs": theme.get("page_refs", [])}
+            row["runs"][run["job_id"]] = cell
+            row["models"].setdefault(run["model_id"], cell)  # older clients read by model
 
     return {
         "document_id": document_id,
-        "models": [{"model_id": m["model_id"], "job_id": m["job_id"], "completed_at": m.get("completed_at")} for m in models_data],
+        "runs": [{k: v for k, v in r.items() if k != "themes"} for r in runs],
+        "models": [{"model_id": r["model_id"], "job_id": r["job_id"], "completed_at": r.get("completed_at")} for r in runs],
         "theme_comparison": list(theme_matrix.values()),
-        "counts": {m["model_id"]: {
-            "evidence": m["evidence_count"],
-            "entities": m["entity_count"],
-            "relationships": m["relationship_count"],
-        } for m in models_data},
+        "counts": {r["job_id"]: r["counts"] for r in runs},
     }
 
 
@@ -146,7 +158,9 @@ def lambda_handler(event, context):
     if m and method == "GET":
         document_id = path_params.get("document_id") or m.group(1)
         try:
-            return _resp(200, _compare_results(document_id))
+            qs = event.get("queryStringParameters") or {}
+            jobs = [j.strip() for j in (qs.get("jobs") or "").split(",") if j.strip()]
+            return _resp(200, _compare_results(document_id, jobs or None))
         except Exception:
             LOGGER.exception("Compare failed for %s", document_id)
             return _resp(500, {"detail": "Comparison failed"})

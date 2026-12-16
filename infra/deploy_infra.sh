@@ -14,7 +14,6 @@ ALLOWED_ORIGIN="${ALLOWED_ORIGIN:-*}"
 
 PROCESSOR_FN="jrf-task-extraction-processor"
 RETRIEVAL_FN="jrf-task-extraction-retrieval"
-QA_FN="jrf-task-extraction-qa"
 ROLE_NAME="jrf-task-extraction-role"
 
 JOBS_TABLE="jrf-task-extraction-Jobs"
@@ -84,6 +83,24 @@ aws iam put-role-policy \
       },
       {
         \"Effect\": \"Allow\",
+        \"Action\": [\"dynamodb:GetItem\",\"dynamodb:Scan\"],
+        \"Resource\": [
+          \"arn:aws:dynamodb:$REGION:$ACCOUNT:table/jrf-task-ocr-DocumentOCR\",
+          \"arn:aws:dynamodb:$REGION:$ACCOUNT:table/jrf-task-data-EntityTaxonomy\"
+        ]
+      },
+      {
+        \"Effect\": \"Allow\",
+        \"Action\": [\"s3:GetObject\"],
+        \"Resource\": [\"arn:aws:s3:::$S3_BUCKET/processed/*\"]
+      },
+      {
+        \"Effect\": \"Allow\",
+        \"Action\": [\"s3:DeleteObject\"],
+        \"Resource\": [\"arn:aws:s3:::$S3_BUCKET/jrf-task/extractions/_state/*\"]
+      },
+      {
+        \"Effect\": \"Allow\",
         \"Action\": [\"s3:GetObject\",\"s3:PutObject\",\"s3:ListBucket\"],
         \"Resource\": [
           \"arn:aws:s3:::$S3_BUCKET\",
@@ -113,19 +130,16 @@ echo "=== Step 3: Package Lambda functions ==="
 
 cd "$(dirname "$0")/../backend"
 
-zip -q processor.zip \
+mkdir -p dist && rm -f dist/processor.zip dist/retrieval.zip
+zip -q dist/processor.zip \
   lambda_extraction_processor.py \
   extraction_chunker.py \
   extraction_models.py \
-  extraction_pipeline.py
+  extraction_pipeline.py \
+  extraction_themes.py
 
-zip -q retrieval.zip \
+zip -q dist/retrieval.zip \
   lambda_extraction_retrieval.py
-
-zip -q qa.zip \
-  lambda_extraction_qa.py \
-  extraction_models.py \
-  extraction_pipeline.py
 
 echo "=== Step 4: Deploy Lambda functions ==="
 
@@ -134,7 +148,9 @@ ENV_PROCESSOR="Variables={
   RESULTS_TABLE=$RESULTS_TABLE,
   S3_BUCKET=$S3_BUCKET,
   OCR_API_BASE_URL=$OCR_API_URL,
-  MAX_CHUNK_CHARS=10000,
+  DOCUMENTS_TABLE=jrf-task-ocr-DocumentOCR,
+  TAXONOMY_TABLE=jrf-task-data-EntityTaxonomy,
+  MAX_CHUNK_CHARS=14000,
   EXTRACTION_MAX_CONCURRENCY=4,
   ALLOWED_ORIGIN=$ALLOWED_ORIGIN
 }"
@@ -146,25 +162,18 @@ ENV_RETRIEVAL="Variables={
   ALLOWED_ORIGIN=$ALLOWED_ORIGIN
 }"
 
-ENV_QA="Variables={
-  RESULTS_TABLE=$RESULTS_TABLE,
-  S3_BUCKET=$S3_BUCKET,
-  ALLOWED_ORIGIN=$ALLOWED_ORIGIN
-}"
-
-for FN in "$PROCESSOR_FN" "$RETRIEVAL_FN" "$QA_FN"; do
+for FN in "$PROCESSOR_FN" "$RETRIEVAL_FN"; do
   if aws lambda get-function --function-name "$FN" --region "$REGION" &>/dev/null; then
     echo "Updating $FN..."
     CONFIG_ARGS=()
     case "$FN" in
       *processor*)
-        ZIP="processor.zip"
+        ZIP="dist/processor.zip"
         HANDLER="lambda_extraction_processor.lambda_handler"
         ENV="$ENV_PROCESSOR"
         CONFIG_ARGS=(--memory-size 3008 --timeout 900)
         ;;
-      *retrieval*) ZIP="retrieval.zip"; HANDLER="lambda_extraction_retrieval.lambda_handler"; ENV="$ENV_RETRIEVAL" ;;
-      *qa*)        ZIP="qa.zip";        HANDLER="lambda_extraction_qa.lambda_handler";        ENV="$ENV_QA" ;;
+      *retrieval*) ZIP="dist/retrieval.zip"; HANDLER="lambda_extraction_retrieval.lambda_handler"; ENV="$ENV_RETRIEVAL" ;;
     esac
     aws lambda update-function-code \
       --function-name "$FN" \
@@ -178,9 +187,8 @@ for FN in "$PROCESSOR_FN" "$RETRIEVAL_FN" "$QA_FN"; do
   else
     echo "Creating $FN..."
     case "$FN" in
-      *processor*) ZIP="processor.zip"; HANDLER="lambda_extraction_processor.lambda_handler"; ENV="$ENV_PROCESSOR"; MEM=3008; TIMEOUT=900 ;;
-      *retrieval*) ZIP="retrieval.zip"; HANDLER="lambda_extraction_retrieval.lambda_handler"; ENV="$ENV_RETRIEVAL"; MEM=256; TIMEOUT=30 ;;
-      *qa*)        ZIP="qa.zip";        HANDLER="lambda_extraction_qa.lambda_handler";        ENV="$ENV_QA";        MEM=256; TIMEOUT=60 ;;
+      *processor*) ZIP="dist/processor.zip"; HANDLER="lambda_extraction_processor.lambda_handler"; ENV="$ENV_PROCESSOR"; MEM=3008; TIMEOUT=900 ;;
+      *retrieval*) ZIP="dist/retrieval.zip"; HANDLER="lambda_extraction_retrieval.lambda_handler"; ENV="$ENV_RETRIEVAL"; MEM=256; TIMEOUT=30 ;;
     esac
     aws lambda create-function \
       --function-name "$FN" \
@@ -196,12 +204,18 @@ for FN in "$PROCESSOR_FN" "$RETRIEVAL_FN" "$QA_FN"; do
   fi
 done
 
+# The worker continues long jobs itself; AWS must not re-run a failed or timed-out
+# async invocation (that used to triple Bedrock cost on large documents).
+aws lambda put-function-event-invoke-config \
+  --function-name "$PROCESSOR_FN" \
+  --maximum-retry-attempts 0 \
+  --region "$REGION" --output text --query 'FunctionArn' || true
+
 echo "=== Step 5: API Gateway routes on existing jrf-task-ocr-api ==="
 
 # Get Lambda ARNs
 PROCESSOR_ARN=$(aws lambda get-function --function-name "$PROCESSOR_FN" --region "$REGION" --query 'Configuration.FunctionArn' --output text)
 RETRIEVAL_ARN=$(aws lambda get-function --function-name "$RETRIEVAL_FN" --region "$REGION" --query 'Configuration.FunctionArn' --output text)
-QA_ARN=$(aws lambda get-function --function-name "$QA_FN" --region "$REGION" --query 'Configuration.FunctionArn' --output text)
 
 # Create integrations
 PROC_INT=$(aws apigatewayv2 create-integration \
@@ -220,15 +234,7 @@ RETR_INT=$(aws apigatewayv2 create-integration \
   --region "$REGION" \
   --query 'IntegrationId' --output text)
 
-QA_INT=$(aws apigatewayv2 create-integration \
-  --api-id "$OCR_API_ID" \
-  --integration-type AWS_PROXY \
-  --integration-uri "$QA_ARN" \
-  --payload-format-version "2.0" \
-  --region "$REGION" \
-  --query 'IntegrationId' --output text)
-
-echo "Integrations: PROC=$PROC_INT RETR=$RETR_INT QA=$QA_INT"
+echo "Integrations: PROC=$PROC_INT RETR=$RETR_INT"
 
 # Add routes
 declare -A ROUTES=(
@@ -239,7 +245,8 @@ declare -A ROUTES=(
   ["GET /api/extraction/results/{document_id}"]="$RETR_INT"
   ["GET /api/extraction/results/{document_id}/{job_id}"]="$RETR_INT"
   ["GET /api/extraction/compare/{document_id}"]="$RETR_INT"
-  ["POST /api/extraction/qa"]="$QA_INT"
+  ["GET /api/extraction/documents"]="$PROC_INT"
+  ["POST /api/extraction/chat"]="$PROC_INT"
 )
 
 for ROUTE_KEY in "${!ROUTES[@]}"; do
@@ -253,7 +260,7 @@ for ROUTE_KEY in "${!ROUTES[@]}"; do
 done
 
 # Lambda invoke permissions
-for FN_ARN in "$PROCESSOR_ARN" "$RETRIEVAL_ARN" "$QA_ARN"; do
+for FN_ARN in "$PROCESSOR_ARN" "$RETRIEVAL_ARN"; do
   FN_NAME=$(basename "$FN_ARN")
   aws lambda add-permission \
     --function-name "$FN_NAME" \
@@ -281,5 +288,6 @@ echo "  GET  $OCR_API_URL/api/extraction/jobs/{job_id}"
 echo "  GET  $OCR_API_URL/api/extraction/results/{document_id}"
 echo "  GET  $OCR_API_URL/api/extraction/results/{document_id}/{job_id}"
 echo "  GET  $OCR_API_URL/api/extraction/compare/{document_id}"
-echo "  POST $OCR_API_URL/api/extraction/qa"
+echo "  GET  $OCR_API_URL/api/extraction/documents"
+echo "  POST $OCR_API_URL/api/extraction/chat"
 echo "  GET  $OCR_API_URL/api/extraction/health"

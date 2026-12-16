@@ -1,18 +1,27 @@
 """
-extraction_pipeline.py — Single-pass unified extraction per chunk.
+extraction_pipeline.py — grounded, page-aware extraction (v2).
 
-Key design change from v1:
-  BEFORE: 7 separate Bedrock calls per chunk (document understanding, themes,
-          evidence, entities, relationships, events, governance) = very slow.
-  NOW:    1 Bedrock call per chunk extracts ALL stages at once.
-          A final lightweight aggregation pass runs on the full-document text
-          for document-level understanding and theme status.
+Flow for one document and one model
+-----------------------------------
+1. `extraction_chunker.chunk_ocr` packs whole pages (text in reading order,
+   tables as pipe tables with ids, figure markers) into chunks with
+   `[[PAGE n]]` markers.
+2. One Bedrock Converse call per chunk returns themes, evidence, entities,
+   relationships, events and governance arrangements as one JSON object.
+   Every evidence, relationship, event and governance item carries a verbatim
+   quotation and the page it came from (and the table id when it came from a
+   table).
+3. Validation keeps an item only if its quotation is found on that page of the
+   chunk (or elsewhere in the chunk, in which case the page is corrected), and
+   attaches the bounding box of the block that contains it.
+4. Aggregation: theme status is grounded in validated evidence; one synthesis
+   call writes a document-level summary per theme from its evidence; a document
+   understanding call reads the opening pages, the outline and samples from the
+   middle and end.
 
-This mirrors the proven approach in ai_extractor.py:
-  - One prompt per chunk, returns structured JSON
-  - Strict validation (quotation must exist verbatim in chunk text)
-  - Exponential backoff on throttling
-  - Converse API for all models
+`extract_chunks` can stop at a deadline and resume later with the results so
+far (`done`), so a long document can be processed across several Lambda
+invocations without hitting the 15-minute limit.
 """
 from __future__ import annotations
 
@@ -20,489 +29,595 @@ import json
 import logging
 import math
 import os
+import random
+import re
 import time
-from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from typing import Any, Callable
 
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
-from extraction_models import get_model, DEFAULT_MODEL_ID
+from extraction_chunker import CHUNKER_VERSION, normalise_for_match
+from extraction_models import DEFAULT_MODEL_ID, get_model
+from extraction_themes import BUILTIN_THEMES, theme_catalogue_text
 
 _LOG = logging.getLogger(__name__)
 
-RESEARCH_THEMES = [
-    {"id": "T01", "name": "Princely-state governance and political authority"},
-    {"id": "T02", "name": "Administrative and institutional transformations"},
-    {"id": "T03", "name": "Historical systems of environmental governance"},
-    {"id": "T04", "name": "Colonial knowledge production and classification"},
-    {"id": "T05", "name": "Land and water rights, including customary rights"},
-    {"id": "T06", "name": "Commons and collective resource management"},
-    {"id": "T07", "name": "Institutional actors and local powerholders"},
-    {"id": "T08", "name": "Negotiations, petitions and contestations"},
-    {"id": "T09", "name": "Differential resource access and social hierarchy"},
-    {"id": "T10", "name": "Financing and maintenance of environmental infrastructure"},
-    {"id": "T11", "name": "Revenue extraction and agrarian obligations"},
-    {"id": "T12", "name": "Historical experiences of environmental distress"},
-    {"id": "T13", "name": "Sanitation, conservancy and environmental health"},
-    {"id": "T14", "name": "Cultural, customary and spiritual practices"},
-    {"id": "T15", "name": "Historical settlement transformation"},
-    {"id": "T16", "name": "State interventions and differentiated beneficiaries"},
-    {"id": "T17", "name": "Historical continuities and institutional change"},
-    {"id": "T18", "name": "Historical representations of populations and environments"},
-]
+# Kept for backwards compatibility with older imports.
+RESEARCH_THEMES = BUILTIN_THEMES
 
-THEME_IDS = {t["id"] for t in RESEARCH_THEMES}
-THEME_STATUSES = {"PRESENT", "PARTIAL", "LIMITED", "NOT_FOUND", "UNCERTAIN"}
-_THEME_LIST = "\n".join(f"{t['id']}: {t['name']}" for t in RESEARCH_THEMES)
+THEME_STATUSES = ("PRESENT", "PARTIAL", "LIMITED", "UNCERTAIN", "NOT_FOUND")
+STATUS_RANK = {"PRESENT": 5, "PARTIAL": 4, "LIMITED": 3, "UNCERTAIN": 2, "NOT_FOUND": 1}
+ENTITY_TYPES = {"person", "officer", "institution", "community", "village", "location",
+                "water_body", "land", "infrastructure", "event", "resource", "policy"}
+MIN_EVIDENCE_CONFIDENCE = float(os.environ.get("MIN_EVIDENCE_CONFIDENCE", "0.6"))
+CHUNK_MAX_TOKENS = int(os.environ.get("CHUNK_MAX_TOKENS", "3500"))
 
-_bedrock_clients: dict[str, Any] = {}
 MAX_PARALLEL_CHUNKS = int(os.environ.get("EXTRACTION_MAX_CONCURRENCY", "4"))
 if not 1 <= MAX_PARALLEL_CHUNKS <= 8:
     raise ValueError("EXTRACTION_MAX_CONCURRENCY must be between 1 and 8")
 
+_bedrock_clients: dict[str, Any] = {}
+_RETRYABLE = {"ThrottlingException", "TooManyRequestsException", "ServiceUnavailableException",
+              "ModelNotReadyException", "InternalServerException"}
+
 
 def _bedrock(region: str):
     if region not in _bedrock_clients:
+        # One retry layer only: botocore does not retry; _converse backs off itself.
         _bedrock_clients[region] = boto3.client(
-            "bedrock-runtime",
-            region_name=region,
-            config=Config(
-                retries={"mode": "adaptive", "total_max_attempts": 5},
-                connect_timeout=10,
-                read_timeout=120,
-            ),
+            "bedrock-runtime", region_name=region,
+            config=Config(retries={"mode": "standard", "total_max_attempts": 1},
+                          connect_timeout=10, read_timeout=180, max_pool_connections=16),
         )
     return _bedrock_clients[region]
 
 
-def _converse(model_id: str, system_text: str, user_text: str, max_tokens: int = 2500) -> str:
+def converse(model_id: str, system_text: str, user_text: str, max_tokens: int = 2500,
+             attempts: int = 5) -> tuple[str, dict]:
+    """Converse call with jittered backoff on throttling. Returns (text, usage)."""
     cfg = get_model(model_id)
     client = _bedrock(cfg["region"])
-    for attempt in range(6):
+    for attempt in range(attempts):
         try:
             resp = client.converse(
                 modelId=model_id,
                 system=[{"text": system_text}],
                 messages=[{"role": "user", "content": [{"text": user_text}]}],
-                inferenceConfig={
-                    "maxTokens": min(max_tokens, cfg["max_tokens"]),
-                    "temperature": 0.1,
-                },
+                inferenceConfig={"maxTokens": min(max_tokens, cfg["max_tokens"]), "temperature": 0.1},
             )
             content = resp["output"]["message"]["content"]
-            return next((p["text"] for p in content if p.get("text")), "")
-        except ClientError as e:
-            code = e.response.get("Error", {}).get("Code", "")
-            if code not in {"ThrottlingException", "TooManyRequestsException",
-                            "ServiceUnavailableException"} or attempt == 5:
+            usage = resp.get("usage") or {}
+            text = next((p["text"] for p in content if p.get("text")), "")
+            return text, {"input_tokens": int(usage.get("inputTokens", 0)),
+                          "output_tokens": int(usage.get("outputTokens", 0)),
+                          "stop_reason": resp.get("stopReason", "")}
+        except ClientError as exc:
+            code = exc.response.get("Error", {}).get("Code", "")
+            if code not in _RETRYABLE or attempt == attempts - 1:
                 raise
-            import random
-            sleep = min(2 ** (attempt + 1), 30) + random.uniform(0, 2)
-            _LOG.info("Throttled attempt %d — sleeping %.1fs", attempt + 1, sleep)
+            sleep = min(2 ** (attempt + 1), 20) + random.uniform(0, 1.5)
+            _LOG.info("Bedrock %s (attempt %d); retrying in %.1fs", code, attempt + 1, sleep)
             time.sleep(sleep)
-    return ""
+    return "", {}
 
 
-def _parse_json(text: str, fallback):
-    cleaned = text.strip()
+def _converse(model_id: str, system_text: str, user_text: str, max_tokens: int = 2500) -> str:
+    """Text-only wrapper kept for older callers."""
+    return converse(model_id, system_text, user_text, max_tokens)[0]
+
+
+def parse_json(text: str, fallback):
+    cleaned = (text or "").strip()
     if cleaned.startswith("```"):
         cleaned = cleaned.split("\n", 1)[-1]
         if cleaned.rstrip().endswith("```"):
             cleaned = cleaned.rstrip()[:-3].strip()
-    for start_char, end_char in [('{', '}'), ('[', ']')]:
-        s = cleaned.find(start_char)
-        e = cleaned.rfind(end_char)
+    for start_char, end_char in (("{", "}"), ("[", "]")):
+        s, e = cleaned.find(start_char), cleaned.rfind(end_char)
         if s >= 0 and e > s:
             try:
                 return json.loads(cleaned[s:e + 1])
             except json.JSONDecodeError:
-                pass
-    _LOG.warning("Could not parse JSON: %.300s", text)
+                continue
+    _LOG.warning("Could not parse model JSON: %.300s", text)
     return fallback
 
 
-# ── Single unified prompt per chunk ──────────────────────────────────────────
+_parse_json = parse_json  # backwards-compatible name
 
-CHUNK_SYSTEM = f"""You are a senior historical research analyst for the BREATHE project studying South Asian administrative and environmental history (1800-1948).
-Given an OCR text chunk, perform deep structured extraction and return ONE JSON object.
 
-RESEARCH THEMES (use exact IDs):
-{_THEME_LIST}
+# ── Prompt ───────────────────────────────────────────────────────────────────
 
-Return ONLY this JSON object (no markdown, no preamble):
+def build_chunk_system(themes: list[dict]) -> str:
+    return f"""You are a senior historical research analyst for the BREATHE project (South Asian administrative and environmental history).
+You receive OCR text from a historical or policy document. Pages start with [[PAGE n]] markers. Tables appear between
+[TABLE id | page n] and [END TABLE id] as pipe tables; figures appear as [FIGURE id | page n] markers.
+
+RESEARCH THEMES (use these exact theme_id values):
+{theme_catalogue_text(themes)}
+
+Return ONE JSON object and nothing else:
 {{
   "themes_found": [
-    {{
-      "theme_id": "T01",
-      "status": "PRESENT|PARTIAL|LIMITED|NOT_FOUND|UNCERTAIN",
-      "summary": "2-4 sentence description explaining HOW this theme appears in the text, what specific aspects are covered, and why it is relevant to the research"
-    }}
+    {{"theme_id": "<id>", "status": "PRESENT|PARTIAL|LIMITED|UNCERTAIN", "summary": "2-3 sentences on how the theme appears in this excerpt: actors, places, practices, numbers"}}
   ],
   "evidence": [
-    {{
-      "theme_id": "T01",
-      "statement": "A clear, specific statement (2-3 sentences) explaining what the document says about this theme, naming specific actors, places, institutions, or practices mentioned",
-      "quotation": "exact verbatim words copied from the OCR text, 8-35 words, that directly support the statement above",
-      "confidence": 0.85
-    }}
+    {{"theme_id": "<id>", "page": 12, "source": "text|table", "table_id": "T12.1 or null",
+      "statement": "1-2 sentences saying what the source shows for this theme, naming actors, places, dates and figures",
+      "quotation": "8-40 words copied EXACTLY from that page (for tables: copy a row's cell text in order)",
+      "confidence": 0.0}}
   ],
   "entities": [
-    {{
-      "type": "person|officer|institution|community|village|location|water_body|land|infrastructure|event",
-      "name": "exact name as it appears in the document",
-      "context": "1-2 sentences describing this entity's role or significance in the document"
-    }}
+    {{"type": "person|officer|institution|community|village|location|water_body|land|infrastructure|resource|policy|event",
+      "name": "name exactly as written", "page": 12, "context": "one sentence on its role here"}}
   ],
   "relationships": [
-    {{
-      "subject": "actor or institution name",
-      "action": "specific action or relationship verb phrase",
-      "object": "target entity, resource, or institution",
-      "quotation": "exact supporting words from OCR 8-30 words"
-    }}
+    {{"subject": "actor", "action": "verb phrase", "object": "target", "page": 12, "quotation": "exact 8-35 word quotation"}}
   ],
   "events": [
-    {{
-      "description": "exact verbatim source wording for this event (same text as quotation)",
-      "date": "specific date or period when the event occurred — NOT the publication date",
-      "actors": ["name of person or institution involved"],
-      "location": "specific place name or null",
-      "quotation": "exact supporting words from OCR 8-30 words"
-    }}
+    {{"date": "date or period the event happened (not the publication date)", "actors": ["..."], "location": "place or null",
+      "page": 12, "quotation": "exact 8-35 word quotation describing the event"}}
   ],
   "governance": [
-    {{
-      "resource": "specific resource, infrastructure, or land type",
-      "actor": "institution or person responsible",
-      "arrangement": "2-3 sentence description of the governance arrangement including rights, access rules, financing, or maintenance responsibilities"
-    }}
+    {{"resource": "resource, land or infrastructure", "actor": "responsible institution or person", "theme_id": "<id or null>",
+      "arrangement": "1-2 sentences: rights, access rules, financing, maintenance or revenue as stated",
+      "page": 12, "quotation": "exact 8-35 word quotation"}}
   ]
 }}
 
-RULES:
-- every relationship and event must have a non-empty quotation copied EXACTLY from the OCR text
-- quotation fields are required strings — never use null, an empty string, a paraphrase, or a summary
-- omit any relationship or event if you cannot copy an exact 8-30 word quotation from the OCR text
-- do not add a purpose, significance, cause, or consequence unless the source states it
-- event descriptions must be exact source quotations, not model-written summaries
-- summaries and statements must be descriptive and specific — avoid vague generalisations
-- only include themes_found where status is PRESENT, PARTIAL, LIMITED, or UNCERTAIN
-- only include evidence where confidence >= 0.65
-- return empty arrays [] for sections with no findings
-- preserve original spellings of place names, personal names, and institutional names
-- do NOT invent or infer information not explicitly stated in the text"""
+RULES
+- Use the [[PAGE n]] marker above the text you quote for "page".
+- Every quotation must be copied character-for-character from the excerpt. Never paraphrase inside a quotation.
+  If you cannot quote it, leave the item out.
+- Tables carry the numbers: when a table supports a theme (revenue, rainfall, crops, population, expenditure...),
+  add evidence with source "table" and its table_id, and state the figures with their units and years.
+- Include only themes that the excerpt actually discusses. Do not list absent themes.
+- confidence is how directly the quotation supports the statement (0.6 = indirect, 0.9 = explicit).
+- Keep original spellings of names and places. Do not infer causes, purposes or outcomes the text does not state.
+- Return [] for any section without findings. Prefer fewer, well-quoted items over many weak ones."""
 
 
-def _validate_quotation(quotation: str, chunk_text: str) -> bool:
-    """Quotation must appear verbatim (case-insensitive) in the chunk."""
-    q = " ".join(quotation.split()).lower()
-    t = " ".join(chunk_text.split()).lower()
-    return q in t
+DOC_UNDERSTANDING_SYSTEM = """You are a historical document analyst. From the excerpts (opening pages, outline and samples), return ONLY a JSON object:
+{
+  "document_type": "Government Report|Administration Report|Gazetteer|Census|Petition|Letter|Revenue Record|Policy Document|Speech|Research Paper|Book|Other",
+  "title": "full title as written, or null",
+  "author_or_authority": "author or issuing authority, or null",
+  "publication_date": "publication date of this document (not of events inside it), or null",
+  "historical_period_covered": "period described, e.g. 1881-1899, or null",
+  "main_subject": "2-3 sentences on the subject and its research relevance",
+  "geographic_focus": "regions, districts or places covered, or null",
+  "document_structure": "how the document is organised (parts, chapters, tables, appendices)"
+}
+Do not invent anything that is not in the excerpts."""
 
 
-def _extract_chunk(chunk: dict, model_id: str) -> dict:
-    """Single Bedrock call extracting all stages from one chunk."""
-    page_info = f"Pages {chunk['page']}-{chunk.get('page_end', chunk['page'])}"
-    user_text = f"{page_info} OCR excerpt:\n\n{chunk['text']}"
-    raw = _converse(model_id, CHUNK_SYSTEM, user_text, max_tokens=2500)
-    result = _parse_json(raw, {})
+THEME_SYNTHESIS_SYSTEM = """You write document-level research summaries. For each theme you get grounded evidence
+statements (with pages) from one document. Return ONLY a JSON object mapping theme_id to a 2-4 sentence summary that
+says what the document shows for that theme, citing pages like (p. 12). Use only the given statements."""
+
+
+# ── Validation helpers ───────────────────────────────────────────────────────
+
+def _squash(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", normalise_for_match(text))
+
+
+class ChunkIndex:
+    """Normalised text per page / table / unit of one chunk, for quotation checks."""
+
+    def __init__(self, chunk: dict):
+        self.units = chunk.get("units") or []
+        self.pages = chunk.get("pages") or [chunk.get("page", 1)]
+        self.page_text: dict[int, str] = {}
+        self.page_squash: dict[int, str] = {}
+        self.unit_norm: list[tuple[dict, str]] = []
+        for unit in self.units:
+            norm = normalise_for_match(unit.get("text", ""))
+            self.unit_norm.append((unit, norm))
+            self.page_text[unit["page"]] = self.page_text.get(unit["page"], "") + " " + norm
+        if not self.units:  # chunk from an older chunker: one block of text
+            page = chunk.get("page", 1)
+            self.page_text[page] = normalise_for_match(chunk.get("text", ""))
+        self.page_squash = {p: _squash(t) for p, t in self.page_text.items()}
+
+    def locate(self, quotation: str, page_hint=None):
+        """Return (page, unit or None) where the quotation occurs, or None."""
+        q = normalise_for_match(quotation)
+        if len(q) < 12:
+            return None
+        qs = _squash(q)
+        try:
+            hint = int(page_hint) if page_hint is not None else None
+        except (TypeError, ValueError):
+            hint = None
+        order = ([hint] if hint in self.page_text else []) + [p for p in self.page_text if p != hint]
+        for page in order:
+            if q in self.page_text[page] or (len(qs) >= 20 and qs in self.page_squash[page]):
+                return page, self._unit_for(q, page)
+        return None
+
+    def _unit_for(self, q: str, page: int):
+        head = " ".join(q.split()[:6])
+        for unit, norm in self.unit_norm:
+            if unit["page"] == page and head and head in norm:
+                return unit
+        return None
+
+    def mentions(self, name: str):
+        n = normalise_for_match(name)
+        if len(n) < 2:
+            return None
+        for page, text in self.page_text.items():
+            if n in text:
+                return page
+        return None
+
+
+def _words(text, limit) -> str:
+    return " ".join(str(text or "").split())[:limit]
+
+
+def _ground(item: dict, idx: ChunkIndex) -> dict | None:
+    quotation = _words(item.get("quotation"), 600)
+    if not quotation:
+        return None
+    hit = idx.locate(quotation, item.get("page"))
+    if not hit:
+        return None
+    page, unit = hit
+    grounded = {"quotation": quotation, "page": page}
+    if unit:
+        grounded["bbox"] = unit.get("bbox")
+        if unit.get("kind") == "table":
+            grounded["source_type"] = "table"
+            grounded["table_id"] = unit.get("ref")
+    return grounded
+
+
+def validate_chunk_result(result: dict, chunk: dict, theme_ids: set[str]) -> dict:
+    """Keep only grounded items; fix pages from where the quotation was found."""
+    idx = ChunkIndex(chunk)
+    chunk_index = chunk.get("chunk_index", 0)
+    out = {"themes": [], "evidence": [], "entities": [], "relationships": [], "events": [], "governance": []}
     if not isinstance(result, dict):
-        return {}
-    return result
+        return out
 
-
-def _validate_chunk_result(result: dict, chunk: dict) -> dict:
-    """Validate and clean a single chunk's extraction result."""
-    chunk_text = chunk.get("text", "")
-    page = chunk.get("page", 1)
-
-    # Themes
-    themes = []
-    for t in (result.get("themes_found") or []):
+    for t in result.get("themes_found") or []:
         if not isinstance(t, dict):
             continue
         tid = str(t.get("theme_id", "")).strip().upper()
         status = str(t.get("status", "")).strip().upper()
-        if tid not in THEME_IDS or status not in THEME_STATUSES:
-            continue
-        themes.append({
-            "theme_id": tid,
-            "status": status,
-            "summary": str(t.get("summary", ""))[:300],
-            "page": page,
-        })
+        if tid in theme_ids and status in STATUS_RANK and status != "NOT_FOUND":
+            out["themes"].append({"theme_id": tid, "status": status, "summary": _words(t.get("summary"), 600),
+                                  "page": chunk.get("page", 1)})
 
-    # Evidence
-    evidence = []
-    for e in (result.get("evidence") or []):
+    for e in result.get("evidence") or []:
         if not isinstance(e, dict):
             continue
-        quotation = " ".join(str(e.get("quotation", "")).split())
-        statement = " ".join(str(e.get("statement", "")).split())
         tid = str(e.get("theme_id", "")).strip().upper()
-        if not quotation or not statement or tid not in THEME_IDS:
-            continue
-        if not _validate_quotation(quotation, chunk_text):
-            continue
+        statement = _words(e.get("statement"), 500)
         try:
             conf = float(e.get("confidence", 0))
         except (TypeError, ValueError):
             continue
-        if not math.isfinite(conf) or conf < 0.65:
+        if tid not in theme_ids or not statement or not math.isfinite(conf) or conf < MIN_EVIDENCE_CONFIDENCE:
             continue
-        evidence.append({
-            "theme_id": tid,
-            "statement": statement[:300],
-            "quotation": quotation[:400],
-            "page": page,
-            "chunk_index": chunk.get("chunk_index", 0),
-            "bbox": chunk.get("bbox"),
-            "confidence": round(conf, 3),
+        grounded = _ground(e, idx)
+        if not grounded:
+            continue
+        source_type = grounded.get("source_type") or ("table" if str(e.get("source", "")).lower() == "table" and e.get("table_id") in (chunk.get("table_ids") or []) else "text")
+        out["evidence"].append({
+            "theme_id": tid, "statement": statement, "confidence": round(min(conf, 1.0), 3),
+            "chunk_index": chunk_index, "source_type": source_type,
+            "table_id": grounded.get("table_id") or (e.get("table_id") if source_type == "table" else None),
+            **{k: v for k, v in grounded.items() if k not in ("source_type", "table_id")},
         })
 
-    # Entities
-    entities = []
-    valid_types = {"person", "officer", "institution", "community", "village",
-                   "location", "water_body", "land", "infrastructure", "event"}
-    for en in (result.get("entities") or []):
+    for en in result.get("entities") or []:
         if not isinstance(en, dict):
             continue
-        name = " ".join(str(en.get("name", "")).split())
+        name = _words(en.get("name"), 200)
         etype = str(en.get("type", "")).strip().lower()
-        if not name or etype not in valid_types:
+        if not name or etype not in ENTITY_TYPES:
             continue
-        entities.append({
-            "type": etype,
-            "name": name[:200],
-            "context": str(en.get("context", ""))[:200],
-            "page": page,
-        })
+        page = idx.mentions(name)
+        if page is None:
+            continue  # name not in the source text
+        out["entities"].append({"type": etype, "name": name, "context": _words(en.get("context"), 300), "page": page})
 
-    # Relationships
-    relationships = []
-    for r in (result.get("relationships") or []):
+    for r in result.get("relationships") or []:
         if not isinstance(r, dict):
             continue
-        subject = " ".join(str(r.get("subject", "")).split())
-        action = " ".join(str(r.get("action", "")).split())
-        obj = " ".join(str(r.get("object", "")).split())
-        quotation = " ".join(str(r.get("quotation", "")).split())
-        if not (subject and action and obj and quotation):
-            continue
-        if not _validate_quotation(quotation, chunk_text):
-            continue
-        relationships.append({
-            "subject": subject[:200],
-            "action": action[:200],
-            "object": obj[:200],
-            "quotation": quotation[:400],
-            "page": page,
-        })
+        subject, action, obj = (_words(r.get(k), 200) for k in ("subject", "action", "object"))
+        grounded = _ground(r, idx) if subject and action and obj else None
+        if grounded:
+            out["relationships"].append({"subject": subject, "action": action, "object": obj, **grounded})
 
-    # Events
-    events = []
-    for ev in (result.get("events") or []):
+    for ev in result.get("events") or []:
         if not isinstance(ev, dict):
             continue
-        description = " ".join(str(ev.get("description", "")).split())
-        quotation = " ".join(str(ev.get("quotation", "")).split())
-        if not description or not quotation:
+        grounded = _ground(ev, idx)
+        if not grounded:
             continue
-        if not _validate_quotation(quotation, chunk_text):
-            continue
-        events.append({
-            "description": quotation[:300],
-            "date": str(ev.get("date", "") or "")[:100],
-            "actors": [str(a) for a in (ev.get("actors") or []) if a][:8],
-            "location": str(ev.get("location", "") or "")[:200],
-            "quotation": quotation[:400],
-            "page": page,
-        })
+        actors = [_words(a, 120) for a in (ev.get("actors") or []) if isinstance(a, str) and a.strip()][:8]
+        out["events"].append({"description": grounded["quotation"][:400], "date": _words(ev.get("date"), 100),
+                              "actors": actors, "location": _words(ev.get("location"), 200), **grounded})
 
-    # Governance
-    governance = []
-    for g in (result.get("governance") or []):
+    for g in result.get("governance") or []:
         if not isinstance(g, dict):
             continue
-        resource = " ".join(str(g.get("resource", "")).split())
-        if not resource:
+        resource = _words(g.get("resource"), 200)
+        grounded = _ground(g, idx) if resource else None
+        if not grounded:
             continue
-        governance.append({
-            "resource": resource[:200],
-            "actor": str(g.get("actor", "") or "")[:200],
-            "arrangement": str(g.get("arrangement", "") or "")[:300],
-            "page": page,
-        })
-
-    return {
-        "themes": themes,
-        "evidence": evidence,
-        "entities": entities,
-        "relationships": relationships,
-        "events": events,
-        "governance": governance,
-    }
+        tid = str(g.get("theme_id") or "").strip().upper()
+        out["governance"].append({"resource": resource, "actor": _words(g.get("actor"), 200),
+                                  "arrangement": _words(g.get("arrangement"), 500),
+                                  "theme_id": tid if tid in theme_ids else None, **grounded})
+    return out
 
 
-# ── Document-level aggregation ────────────────────────────────────────────────
-
-DOC_UNDERSTANDING_SYSTEM = """You are a historical document analyst. Analyse this OCR text and return ONLY a JSON object:
-{
-  "document_type": "Government Report|Gazetteer|Census|Petition|Letter|Revenue Record|Policy Document|Research Paper|Book|Other",
-  "title": "full title as it appears in the document, or null",
-  "author_or_authority": "author name or issuing authority, or null",
-  "publication_date": "date of publication of this document (not historical events described within it), or null",
-  "historical_period_covered": "the historical time period described or analysed in the document, e.g. 1850-1900, or null",
-  "main_subject": "2-3 sentence description of the document's primary subject matter and research relevance",
-  "geographic_focus": "specific region, district, or place names covered, or null",
-  "document_structure": "brief description of how the document is organised, e.g. chapters, sections, tables"
-}
-Return ONLY the JSON object. Do not invent information not present in the text."""
+_validate_chunk_result = validate_chunk_result  # backwards-compatible name
 
 
-def _document_understanding(chunks: list[dict], model_id: str) -> dict:
-    # Use first 2 chunks only — fast, cheap
-    sample = " ".join(c["text"] for c in chunks[:2])[:4000]
-    raw = _converse(model_id, DOC_UNDERSTANDING_SYSTEM, f"OCR TEXT:\n{sample}", max_tokens=600)
-    result = _parse_json(raw, {})
-    return result if isinstance(result, dict) else {}
+# ── Per-chunk extraction with a deadline ─────────────────────────────────────
 
-
-def _aggregate_themes(all_chunk_themes: list[list[dict]]) -> list[dict]:
-    """Merge per-chunk theme findings into document-level theme summary."""
-    STATUS_RANK = {"PRESENT": 5, "PARTIAL": 4, "LIMITED": 3, "UNCERTAIN": 2, "NOT_FOUND": 1}
-    theme_map: dict[str, dict] = {}
-
-    for chunk_themes in all_chunk_themes:
-        for t in chunk_themes:
-            tid = t["theme_id"]
-            if tid not in theme_map:
-                theme_map[tid] = {
-                    "theme_id": tid,
-                    "theme_name": next((x["name"] for x in RESEARCH_THEMES if x["id"] == tid), tid),
-                    "status": t["status"],
-                    "summaries": [t["summary"]] if t.get("summary") else [],
-                    "page_refs": [t["page"]],
-                }
-            else:
-                existing = theme_map[tid]
-                # Keep highest-ranked status
-                if STATUS_RANK.get(t["status"], 0) > STATUS_RANK.get(existing["status"], 0):
-                    existing["status"] = t["status"]
-                if t.get("summary"):
-                    existing["summaries"].append(t["summary"])
-                if t["page"] not in existing["page_refs"]:
-                    existing["page_refs"].append(t["page"])
-
-    # Fill in NOT_FOUND for themes with no evidence
-    for theme in RESEARCH_THEMES:
-        if theme["id"] not in theme_map:
-            theme_map[theme["id"]] = {
-                "theme_id": theme["id"],
-                "theme_name": theme["name"],
-                "status": "NOT_FOUND",
-                "summaries": [],
-                "page_refs": [],
-            }
-
-    result = []
-    for t in theme_map.values():
-        result.append({
-            "theme_id": t["theme_id"],
-            "theme_name": t["theme_name"],
-            "status": t["status"],
-            "summary": t["summaries"][0] if t["summaries"] else "",
-            "page_refs": sorted(set(t["page_refs"])),
-        })
-    return sorted(result, key=lambda x: x["theme_id"])
-
-
-def _deduplicate_entities(all_entities: list[dict]) -> list[dict]:
-    """Merge duplicate entity names across chunks."""
-    seen: dict[str, dict] = {}
-    counter = 0
-    for en in all_entities:
-        key = f"{en['type']}:{en['name'].lower()}"
-        if key not in seen:
-            counter += 1
-            seen[key] = {
-                "entity_id": f"EN{counter:04d}",
-                "entity_type": en["type"],
-                "name": en["name"],
-                "description": en.get("context", ""),
-                "pages": [en["page"]],
-            }
-        else:
-            if en["page"] not in seen[key]["pages"]:
-                seen[key]["pages"].append(en["page"])
-    return list(seen.values())
-
-
-def _extract_and_validate_chunk(task: tuple[int, dict, str, int]) -> dict:
-    index, chunk, model_id, total = task
-    _LOG.info("Chunk %d/%d pages %s-%s", index, total,
-              chunk["page"], chunk.get("page_end", chunk["page"]))
-    validated = _validate_chunk_result(_extract_chunk(chunk, model_id), chunk)
-    _LOG.info("Chunk %d/%d complete", index, total)
+def _extract_one(chunk: dict, model_id: str, system: str, theme_ids: set[str]) -> dict:
+    started = time.time()
+    header = f"Excerpt {chunk.get('chunk_index')} — pages {chunk['page']}-{chunk.get('page_end', chunk['page'])}"
+    raw, usage = converse(model_id, system, f"{header}\n\n{chunk['text']}", max_tokens=CHUNK_MAX_TOKENS)
+    parsed = parse_json(raw, {})
+    validated = validate_chunk_result(parsed, chunk, theme_ids)
+    proposed = sum(len(parsed.get(k) or []) for k in ("evidence", "relationships", "events", "governance")) if isinstance(parsed, dict) else 0
+    kept = sum(len(validated[k]) for k in ("evidence", "relationships", "events", "governance"))
+    validated["stats"] = {"seconds": round(time.time() - started, 2), "proposed": proposed, "kept": kept,
+                          "truncated": usage.get("stop_reason") == "max_tokens", **usage}
     return validated
 
 
-# ── Main pipeline entry point ─────────────────────────────────────────────────
+def extract_chunks(chunks: list[dict], model_id: str, themes: list[dict], done: dict | None = None,
+                   should_stop: Callable[[], bool] | None = None,
+                   on_progress: Callable[[int, int], None] | None = None) -> dict:
+    """Extract every chunk not yet in `done` ({chunk_index: validated}). Stops starting
+    new chunks once should_stop() is true; returns `done` (possibly incomplete)."""
+    done = done if done is not None else {}
+    pending = [c for c in chunks if str(c["chunk_index"]) not in done]
+    if not pending:
+        return done
+    system = build_chunk_system(themes)
+    theme_ids = {t["id"] for t in themes}
+    workers = min(MAX_PARALLEL_CHUNKS, len(pending))
+    _bedrock(get_model(model_id)["region"])
+    _LOG.info("Extracting %d/%d chunks with %s (concurrency %d)", len(pending), len(chunks), model_id, workers)
 
-def run_extraction_pipeline(chunks: list[dict], model_id: str = DEFAULT_MODEL_ID) -> dict:
-    """
-    Run unified single-pass extraction across all chunks.
-    One Bedrock call per chunk (not 7). Then aggregate.
-    """
-    all_themes: list[list[dict]] = []
-    all_evidence: list[dict] = []
-    all_entities: list[dict] = []
-    all_relationships: list[dict] = []
-    all_events: list[dict] = []
-    all_governance: list[dict] = []
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="extract") as pool:
+        queue = list(pending)
+        running = {}
+        while queue or running:
+            while queue and len(running) < workers and not (should_stop and should_stop()):
+                chunk = queue.pop(0)
+                running[pool.submit(_extract_one, chunk, model_id, system, theme_ids)] = chunk
+            if not running:
+                break
+            finished, _ = wait(list(running), return_when=FIRST_COMPLETED)
+            for fut in finished:
+                chunk = running.pop(fut)
+                try:
+                    done[str(chunk["chunk_index"])] = fut.result()
+                except ClientError:
+                    raise
+                except Exception as exc:  # malformed output etc.: record and move on
+                    _LOG.warning("Chunk %s failed: %s", chunk["chunk_index"], exc)
+                    done[str(chunk["chunk_index"])] = {"themes": [], "evidence": [], "entities": [], "relationships": [],
+                                                       "events": [], "governance": [], "stats": {"error": str(exc)[:200]}}
+                if on_progress:
+                    on_progress(len(done), len(chunks))
+    return done
 
-    worker_count = min(MAX_PARALLEL_CHUNKS, len(chunks))
-    _LOG.info("Starting extraction: %d chunks, model=%s, concurrency=%d",
-              len(chunks), model_id, worker_count)
 
-    if chunks:
-        _bedrock(get_model(model_id)["region"])
-        tasks = (
-            (index, chunk, model_id, len(chunks))
-            for index, chunk in enumerate(chunks, start=1)
-        )
-        with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="extraction") as pool:
-            for validated in pool.map(_extract_and_validate_chunk, tasks):
-                all_themes.append(validated["themes"])
-                all_evidence.extend(validated["evidence"])
-                all_entities.extend(validated["entities"])
-                all_relationships.extend(validated["relationships"])
-                all_events.extend(validated["events"])
-                all_governance.extend(validated["governance"])
+# ── Aggregation ──────────────────────────────────────────────────────────────
 
-    _LOG.info("Chunks done. Running document understanding...")
-    doc_understanding = _document_understanding(chunks, model_id)
+def _norm_name(name: str) -> str:
+    n = normalise_for_match(name)
+    n = re.sub(r"^(the|a|an)\s+", "", n)
+    return re.sub(r"[^\w ]", "", n).strip()
 
-    # Number evidence and relationships
-    for idx, ev in enumerate(all_evidence, start=1):
-        ev["evidence_id"] = f"E{idx:04d}"
-    for idx, r in enumerate(all_relationships, start=1):
-        r["rel_id"] = f"R{idx:04d}"
-    for idx, ev in enumerate(all_events, start=1):
-        ev["event_id"] = f"EV{idx:04d}"
-    for idx, g in enumerate(all_governance, start=1):
-        g["matrix_id"] = f"M{idx:04d}"
 
+def _dedupe_entities(items: list[dict]) -> list[dict]:
+    merged: dict[str, dict] = {}
+    for en in items:
+        key = f"{en['type']}:{_norm_name(en['name'])}"
+        if key not in merged:
+            merged[key] = {"entity_type": en["type"], "name": en["name"], "description": en.get("context", ""),
+                           "pages": [en["page"]], "mentions": 1}
+        else:
+            m = merged[key]
+            m["mentions"] += 1
+            if en["page"] not in m["pages"]:
+                m["pages"].append(en["page"])
+            if len(en.get("context", "")) > len(m["description"]):
+                m["description"] = en["context"]
+    out = sorted(merged.values(), key=lambda e: (-e["mentions"], e["name"].lower()))
+    for i, e in enumerate(out, start=1):
+        e["entity_id"] = f"EN{i:04d}"
+        e["pages"].sort()
+    return out
+
+
+def _dedupe_by_quote(items: list[dict], key_fields=()) -> list[dict]:
+    seen, out = set(), []
+    for it in items:
+        key = (_squash(it.get("quotation", ""))[:120],) + tuple(normalise_for_match(str(it.get(k, ""))) for k in key_fields)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(it)
+    return out
+
+
+def _aggregate_themes(themes: list[dict], chunk_themes: list[dict], evidence: list[dict]) -> list[dict]:
+    by_theme: dict[str, dict] = {t["id"]: {"claims": [], "evidence": []} for t in themes}
+    for t in chunk_themes:
+        if t["theme_id"] in by_theme:
+            by_theme[t["theme_id"]]["claims"].append(t)
+    for e in evidence:
+        if e["theme_id"] in by_theme:
+            by_theme[e["theme_id"]]["evidence"].append(e)
+
+    out = []
+    for theme in themes:
+        data = by_theme[theme["id"]]
+        ev = data["evidence"]
+        claimed = max((STATUS_RANK[c["status"]] for c in data["claims"]), default=1)
+        if ev:
+            # Grounded: at least one verified quotation. Breadth decides between PRESENT and PARTIAL.
+            pages = {e["page"] for e in ev}
+            if len(ev) >= 3 and len(pages) >= 2:
+                status = "PRESENT"
+            elif claimed >= STATUS_RANK["PARTIAL"]:
+                status = "PARTIAL"
+            else:
+                status = "LIMITED"
+        else:
+            status = "UNCERTAIN" if data["claims"] else "NOT_FOUND"
+        summaries = sorted((c["summary"] for c in data["claims"] if c.get("summary")), key=len, reverse=True)
+        out.append({
+            "theme_id": theme["id"],
+            "theme_name": theme["name"],
+            "status": status,
+            "summary": summaries[0] if summaries else "",
+            "chunk_summaries": summaries[:6],
+            "evidence_count": len(ev),
+            "page_refs": sorted({e["page"] for e in ev} or {c["page"] for c in data["claims"]}),
+            "table_refs": sorted({e["table_id"] for e in ev if e.get("table_id")}),
+            "keywords": theme.get("keywords", []),
+        })
+    return out
+
+
+def _synthesise_theme_summaries(themes_out: list[dict], evidence: list[dict], model_id: str, usage: dict):
+    blocks = []
+    for t in themes_out:
+        if not t["evidence_count"]:
+            continue
+        ev = sorted((e for e in evidence if e["theme_id"] == t["theme_id"]), key=lambda e: -e["confidence"])[:8]
+        lines = "\n".join(f"- (p. {e['page']}) {e['statement']}" for e in ev)
+        blocks.append(f"THEME {t['theme_id']}: {t['theme_name']}\n{lines}")
+    if not blocks:
+        return
+    try:
+        raw, u = converse(model_id, THEME_SYNTHESIS_SYSTEM, "\n\n".join(blocks)[:24000], max_tokens=2500)
+        _add_usage(usage, u)
+        summaries = parse_json(raw, {})
+        if isinstance(summaries, dict):
+            for t in themes_out:
+                text = summaries.get(t["theme_id"])
+                if isinstance(text, str) and text.strip():
+                    t["summary"] = _words(text, 1200)
+    except Exception as exc:
+        _LOG.warning("Theme synthesis skipped: %s", exc)
+
+
+def _document_sample(chunks: list[dict], limit: int = 9000) -> str:
+    if not chunks:
+        return ""
+    text_all = "\n\n".join(c["text"] for c in chunks)
+    headings = []
+    for c in chunks:
+        headings += [u["text"] for u in (c.get("units") or []) if u.get("kind") == "heading"]
+    opening = text_all[:4500]
+    outline = "\n".join(f"- {h}" for h in headings[:40])
+    mid = chunks[len(chunks) // 2]["text"][:1500] if len(chunks) > 2 else ""
+    end = chunks[-1]["text"][-1200:] if len(chunks) > 1 else ""
+    sample = f"OPENING PAGES:\n{opening}\n\nOUTLINE (headings):\n{outline}\n\nFROM THE MIDDLE:\n{mid}\n\nFROM THE END:\n{end}"
+    return sample[:limit]
+
+
+def _add_usage(total: dict, usage: dict):
+    total["input_tokens"] = total.get("input_tokens", 0) + int(usage.get("input_tokens", 0) or 0)
+    total["output_tokens"] = total.get("output_tokens", 0) + int(usage.get("output_tokens", 0) or 0)
+
+
+def assemble_result(chunks: list[dict], done: dict, model_id: str, themes: list[dict], theme_source: str,
+                    started_at: float | None = None) -> dict:
+    ordered = [done.get(str(c["chunk_index"])) or {} for c in chunks]
+    usage: dict = {}
+    chunk_themes, evidence, entities, relationships, events, governance = [], [], [], [], [], []
+    truncated = failed = 0
+    for res in ordered:
+        chunk_themes += res.get("themes", [])
+        evidence += res.get("evidence", [])
+        entities += res.get("entities", [])
+        relationships += res.get("relationships", [])
+        events += res.get("events", [])
+        governance += res.get("governance", [])
+        stats = res.get("stats") or {}
+        _add_usage(usage, stats)
+        truncated += 1 if stats.get("truncated") else 0
+        failed += 1 if stats.get("error") else 0
+
+    evidence = sorted(_dedupe_by_quote(evidence, ("theme_id",)), key=lambda e: (e["page"], -e["confidence"]))
+    relationships = sorted(_dedupe_by_quote(relationships, ("subject", "object")), key=lambda r: r["page"])
+    events = sorted(_dedupe_by_quote(events), key=lambda e: e["page"])
+    governance = sorted(_dedupe_by_quote(governance, ("resource",)), key=lambda g: g["page"])
+    for i, e in enumerate(evidence, start=1):
+        e["evidence_id"] = f"E{i:04d}"
+    for i, r in enumerate(relationships, start=1):
+        r["rel_id"] = f"R{i:04d}"
+    for i, e in enumerate(events, start=1):
+        e["event_id"] = f"EV{i:04d}"
+    for i, g in enumerate(governance, start=1):
+        g["matrix_id"] = f"M{i:04d}"
+
+    themes_out = _aggregate_themes(themes, chunk_themes, evidence)
+    _synthesise_theme_summaries(themes_out, evidence, model_id, usage)
+
+    understanding = {}
+    try:
+        raw, u = converse(model_id, DOC_UNDERSTANDING_SYSTEM, _document_sample(chunks), max_tokens=800)
+        _add_usage(usage, u)
+        parsed = parse_json(raw, {})
+        understanding = parsed if isinstance(parsed, dict) else {}
+    except Exception as exc:
+        _LOG.warning("Document understanding skipped: %s", exc)
+
+    # Tables cited by evidence, so the UI can show the rows next to the finding.
+    cited = {e["table_id"] for e in evidence if e.get("table_id")}
+    tables = {}
+    for c in chunks:
+        for u in c.get("units") or []:
+            if u.get("kind") == "table" and u.get("ref") in cited and u["ref"] not in tables:
+                tables[u["ref"]] = {"table_id": u["ref"], "page": u["page"], "rows": u.get("rows", [])[:60], "bbox": u.get("bbox")}
+
+    finished = time.time()
     return {
         "model_id": model_id,
         "chunk_count": len(chunks),
-        "document_understanding": doc_understanding,
-        "themes": _aggregate_themes(all_themes),
-        "evidence": all_evidence,
-        "entities": _deduplicate_entities(all_entities),
-        "relationships": all_relationships,
-        "events": all_events,
-        "governance_matrix": all_governance,
+        "chunking": {"strategy": CHUNKER_VERSION, "chunks": len(chunks),
+                     "avg_chars": round(sum(c.get("char_count", len(c["text"])) for c in chunks) / max(1, len(chunks))),
+                     "truncated_chunks": truncated, "failed_chunks": failed},
+        "theme_source": theme_source,
+        "theme_catalogue": [{"theme_id": t["id"], "theme_name": t["name"], "keywords": t.get("keywords", [])} for t in themes],
+        "document_understanding": understanding,
+        "themes": themes_out,
+        "evidence": evidence,
+        "entities": _dedupe_entities(entities),
+        "relationships": relationships,
+        "events": events,
+        "governance_matrix": governance,
+        "tables": list(tables.values()),
+        "usage": usage,
+        "duration_seconds": round(finished - started_at, 1) if started_at else None,
     }
+
+
+def run_extraction_pipeline(chunks: list[dict], model_id: str = DEFAULT_MODEL_ID, themes: list[dict] | None = None,
+                            theme_source: str = "builtin") -> dict:
+    """Single-invocation convenience wrapper (tests, small documents)."""
+    started = time.time()
+    themes = themes or [dict(t) for t in BUILTIN_THEMES]
+    done = extract_chunks(chunks, model_id, themes)
+    return assemble_result(chunks, done, model_id, themes, theme_source, started)
