@@ -59,12 +59,13 @@ export async function fetchJobStatus(job_id) {
   return _get(`/api/extraction/jobs/${job_id}`);
 }
 
-export async function pollJobUntilDone(job_id, onStatus, intervalMs = 6000, maxAttempts = 160) {
+// Long documents run in several worker segments, so allow up to an hour.
+export async function pollJobUntilDone(job_id, onStatus, intervalMs = 6000, maxAttempts = 600) {
   const startedAt = Date.now();
   for (let i = 0; i < maxAttempts; i++) {
     await new Promise(r => setTimeout(r, intervalMs));
     const job = await fetchJobStatus(job_id);
-    onStatus?.(job.status, Math.round((Date.now() - startedAt) / 1000));
+    onStatus?.(job.status, Math.round((Date.now() - startedAt) / 1000), job);
     if (job.status === 'completed' || job.status === 'failed') return job;
   }
   const minutes = Math.ceil((intervalMs * maxAttempts) / 60000);

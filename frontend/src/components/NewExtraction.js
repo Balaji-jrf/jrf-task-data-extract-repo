@@ -29,7 +29,7 @@ export default function NewExtraction({ docs, models, preselect, onClose, onDone
       try {
         set(id, { label: 'Queued', tone: 'grey' });
         const job = await startExtraction(id, modelId);
-        const final = await pollJobUntilDone(job.job_id, (st, secs) => set(id, { label: `${st} · ${secs}s`, tone: 'blue' }));
+        const final = await pollJobUntilDone(job.job_id, (st, secs, job) => set(id, { label: `${job?.stage || st} · ${secs}s`, tone: 'blue' }));
         if (final.status !== 'completed') throw new Error(final.error || 'Job failed');
         set(id, { label: 'Complete', tone: 'green' });
         return { documentId: id, jobId: job.job_id };
