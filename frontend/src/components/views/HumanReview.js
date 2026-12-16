@@ -181,7 +181,7 @@ export default function HumanReview({ docs, runs, target, onTarget, onSaved }) {
       <div className="review-body">
         <div className="review-pdf">
           {doc ? (
-            <PdfViewer documentId={documentId} fileName={docTitle(doc)} totalPages={doc.total_pages} page={page} onPageChange={setPage} compact />
+            <PdfViewer documentId={documentId} fileName={docTitle(doc)} totalPages={doc.total_pages} page={page} onPageChange={setPage} compact fitDefault="page" />
           ) : <div className="eval-empty"><p>The document is not in your library list, so its PDF can't be shown.</p></div>}
         </div>
 

@@ -219,3 +219,16 @@ class RouteTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PageTextRouteTest(unittest.TestCase):
+    def test_returns_ocr_text_per_page_without_tables(self):
+        pages = {"total_pages": 2, "pages": [{"page": 1, "printed": "3", "text": "Famine relief", "tables": [1]},
+                                             {"page": 2, "printed": None, "text": "Plague"}]}
+        with patch.object(processor, "_load_pages", return_value=pages) as load:
+            res = processor._evaluation_route("GET", "/prod/api/extraction/evaluation/doc1/pages", {"headers": {}})
+        load.assert_called_once()
+        body = json.loads(res["body"])
+        self.assertEqual(res["statusCode"], 200)
+        self.assertEqual(body["pages"][0], {"page": 1, "printed": "3", "text": "Famine relief"})
+        self.assertEqual(len(body["pages"]), 2)

@@ -310,10 +310,21 @@ tr.clickable:hover .row-open { opacity: 1; color: var(--accent); }
 .page-strip-cell.has-items { background: rgba(200, 98, 63, var(--d, .5)); }
 .page-strip-cell.is-current { background: var(--ink); transform: scaleY(1.5); }
 .page-strip-cell:hover { background: var(--brand); }
-.pdf-scroll { flex: 1; min-height: 0; overflow: auto; padding: 18px 24px 30px; }
+.pdf-scroll { flex: 1; min-height: 0; overflow: auto; scrollbar-gutter: stable; padding: 18px 24px 30px; }
 .pdf-page-frame { display: flex; justify-content: center; min-width: min-content; }
 .pdf-page-frame .react-pdf__Page { box-shadow: 0 1px 3px rgba(0,0,0,.08), 0 10px 30px rgba(0,0,0,.08); background: #fff; }
 .pdf-page-frame mark { background: rgba(255, 200, 60, .55); color: transparent; border-radius: 2px; }
+.pdf-page-frame mark.is-search { background: rgba(200, 98, 63, .45); }
+.pdf-search { display: flex; align-items: center; gap: 6px; padding: 5px 10px; border-bottom: 1px solid var(--line); background: var(--surface); flex-shrink: 0; color: var(--ink-3); }
+.pdf-search input { flex: 1; min-width: 80px; height: 28px; padding: 0 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font-size: 12.5px; color: var(--ink); }
+.pdf-search-hits { max-height: 168px; overflow-y: auto; border-bottom: 1px solid var(--line); background: var(--bg); flex-shrink: 0; }
+.pdf-search-hit { display: flex; gap: 10px; width: 100%; text-align: left; padding: 6px 12px; border: 0; border-bottom: 1px solid var(--line); background: transparent; cursor: pointer; font-size: 12px; line-height: 1.4; color: var(--ink-2); }
+.pdf-search-hit:hover { background: var(--surface); }
+.pdf-search-hit.is-current { background: var(--surface); box-shadow: inset 3px 0 0 var(--accent, #c8623f); }
+.pdf-search-page { flex-shrink: 0; min-width: 44px; font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
+.pdf-search-snip { overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.pdf-search-snip mark { background: rgba(255, 200, 60, .6); color: inherit; border-radius: 2px; padding: 0 1px; }
+.pdf-search-note { font-size: 11.5px; color: var(--ink-3); white-space: nowrap; }
 .pdf-page-skeleton { aspect-ratio: 0.72; max-width: 100%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
 .pdf-message { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 40px 16px; color: var(--ink-3); }
 .pdf-message.is-error { color: var(--red); }
