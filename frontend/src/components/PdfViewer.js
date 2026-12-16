@@ -80,7 +80,8 @@ export default function PdfViewer({
     setSearch({ term, hits: [], busy: true, done: false });
     const hits = [];
     for (const { page, text } of await pageTexts()) {
-      const flat = text.replace(/\s+/g, ' ');
+      // Join words the OCR split at a line end ("Com- merce" -> "Commerce").
+      const flat = text.replace(/(\p{L})-\s+(\p{Ll})/gu, '$1$2').replace(/\s+/g, ' ');
       const lower = flat.toLowerCase();
       let count = 0; let first = -1; let at = lower.indexOf(term);
       while (at >= 0) { if (first < 0) first = at; count++; at = lower.indexOf(term, at + term.length); }
@@ -109,8 +110,10 @@ export default function PdfViewer({
     const el = scrollRef.current;
     if (!el) return undefined;
     const ro = new ResizeObserver(([entry]) => {
-      setWidth(Math.max(240, entry.contentRect.width - 48));
-      setBox({ w: Math.max(240, entry.contentRect.width - 48), h: Math.max(240, entry.contentRect.height - 48) });
+      // contentRect already excludes the scroll area's padding and its scroll bar gutter.
+      const w = Math.max(240, Math.floor(entry.contentRect.width) - 2);
+      setWidth(w);
+      setBox({ w, h: Math.max(200, Math.floor(entry.contentRect.height) - 2) });
     });
     ro.observe(el);
     return () => ro.disconnect();
@@ -205,7 +208,7 @@ export default function PdfViewer({
         <div className="pdf-search-hits">
           {search.hits.map(h => (
             <button key={h.page} type="button" className={`pdf-search-hit${h.page === current ? ' is-current' : ''}`}
-              onClick={() => onPageChange?.(h.page)}>
+              onClick={() => { onPageChange?.(h.page); setSearch(s => ({ ...s, open: false })); }}>
               <span className="pdf-search-page">p. {h.page}{h.count > 1 ? ` ·${h.count}` : ''}</span>
               <span className="pdf-search-snip">{h.before}<mark>{h.match}</mark>{h.after}</span>
             </button>

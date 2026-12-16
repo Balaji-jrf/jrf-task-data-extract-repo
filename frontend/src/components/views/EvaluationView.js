@@ -56,7 +56,7 @@ export default function EvaluationView({ docs, documentId, reviewer, onReviewer 
   function openReview(run) { setReviewTarget({ documentId: run.document_id, jobId: run.job_id }); setTab('human'); }
 
   return (
-    <div className="eval-view">
+    <div className={`eval-view${tab === 'human' ? ' is-human' : ''}`}>
       <div className="eval-head">
         <div>
           <h1>Evaluation</h1>
@@ -94,7 +94,10 @@ export default function EvaluationView({ docs, documentId, reviewer, onReviewer 
         <p className="tab-intro"><strong>How to use:</strong> numbers in the first columns are measured on every run automatically. For faithfulness and theme relevance, press <strong>Run AI check</strong> on a run in “Every run” below. Precision, recall and F1 appear once the historian has reviewed a run in <strong>Human review</strong>. Hover any column name for its meaning.</p>
       )}
       {tab === 'human' && (
-        <p className="tab-intro"><strong>Step 1, My reference:</strong> read the document and write down the correct facts yourself, before seeing any AI output. <strong>Step 2, Review a run:</strong> check one AI run item by item. With <strong>Blind review</strong> on, the model's name is hidden (shown as “Output 3F”), so you judge the work without knowing which AI made it.</p>
+        <details className="tab-intro">
+          <summary>How the two steps work</summary>
+          <strong>Step 1, My reference:</strong> read the document and write down the correct facts yourself, before seeing any AI output. <strong>Step 2, Review a run:</strong> check one AI run item by item. With <strong>Blind review</strong> on, the model's name is hidden (shown as “Output 3F”), so you judge the work without knowing which AI made it.
+        </details>
       )}
 
       {tab === 'results' && (
