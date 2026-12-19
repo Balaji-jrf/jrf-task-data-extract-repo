@@ -340,8 +340,13 @@ def _run_worker(event: dict, context=None) -> None:
         LOGGER.exception("job=%s failed", job_id)
         err = exc.response.get("Error", {})
         message = err.get("Message", "")
-        detail = ("AWS Marketplace payment validation is blocking this Bedrock model."
-                  if "INVALID_PAYMENT_INSTRUMENT" in message else f"{err.get('Code', 'AWS error')}: {message}")
+        if "INVALID_PAYMENT_INSTRUMENT" in message:
+            detail = "AWS Marketplace payment validation is blocking this Bedrock model."
+        elif err.get("Code") in ("ThrottlingException", "TooManyRequestsException"):
+            detail = (f"Bedrock kept rate-limiting {get_model(model_id)['label']} (ThrottlingException), even after "
+                      "slowing down. Run fewer documents at once, or try again in a few minutes.")
+        else:
+            detail = f"{err.get('Code', 'AWS error')}: {message}"
         _update_job(job_id, status="failed", stage="failed", error=detail[:500])
     except Exception as exc:
         LOGGER.exception("job=%s failed", job_id)

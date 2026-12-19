@@ -194,6 +194,45 @@ class ExtractionRunTests(unittest.TestCase):
         self.assertEqual(result["usage"]["input_tokens"], 40)
 
 
+class ThrottleTests(unittest.TestCase):
+    @patch("extraction_pipeline.THROTTLE_COOLDOWN_S", 0.05)
+    @patch("extraction_pipeline._bedrock")
+    @patch("extraction_pipeline.converse")
+    def test_throttled_chunks_are_requeued_not_fatal(self, fake_converse, _bedrock):
+        from botocore.exceptions import ClientError
+        calls = {}
+        lock = threading.Lock()
+
+        def fake(_model, _system, user, max_tokens=0):
+            page = int(user.split("[[PAGE ")[1].split("]]")[0])
+            with lock:
+                calls[page] = calls.get(page, 0) + 1
+                first = calls[page] == 1
+            if first and page % 2 == 0:
+                raise ClientError({"Error": {"Code": "ThrottlingException", "Message": "Too many requests"}}, "Converse")
+            return json.dumps({"evidence": []}), {"input_tokens": 1}
+
+        fake_converse.side_effect = fake
+        ocr = {"layout": [{"type": "text", "page": p, "text": f"Page {p} text. " + "filler " * 300,
+                           "bbox": [0, 0.1, 1, 0.2]} for p in range(1, 7)]}
+        chunks = list(chunk_ocr(ocr, "d", max_chars=2500))
+        done = extract_chunks(chunks, "amazon.nova-lite-v1:0", THEMES, {})
+        self.assertEqual(len(done), len(chunks))
+        self.assertTrue(all(n == 2 for p, n in calls.items() if p % 2 == 0))
+
+    @patch("extraction_pipeline.THROTTLE_COOLDOWN_S", 0.01)
+    @patch("extraction_pipeline.THROTTLE_REQUEUES", 2)
+    @patch("extraction_pipeline._bedrock")
+    @patch("extraction_pipeline.converse")
+    def test_gives_up_after_repeated_throttling(self, fake_converse, _bedrock):
+        from botocore.exceptions import ClientError
+        fake_converse.side_effect = ClientError({"Error": {"Code": "ThrottlingException", "Message": "x"}}, "Converse")
+        ocr = {"layout": [{"type": "text", "page": 1, "text": "Page one. " + "filler " * 50, "bbox": [0, 0.1, 1, 0.2]}]}
+        with self.assertRaises(ClientError):
+            extract_chunks(list(chunk_ocr(ocr, "d")), "amazon.nova-lite-v1:0", THEMES, {})
+        self.assertEqual(fake_converse.call_count, 3)
+
+
 class WorkerTests(unittest.TestCase):
     def _patches(self, job):
         jobs = MagicMock()

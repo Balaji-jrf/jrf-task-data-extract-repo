@@ -4,6 +4,7 @@ import { startExtraction, pollJobUntilDone } from '../api';
 import { docTitle } from '../lib/format';
 
 const MAX_BATCH = 4;
+const MAX_RUNNING = 2;
 
 /** Dialog: pick up to four documents + a model, then run and track the batch. */
 export default function NewExtraction({ docs, models, preselect, onClose, onDone }) {
@@ -25,9 +26,11 @@ export default function NewExtraction({ docs, models, preselect, onClose, onDone
   async function run() {
     setRunning(true); setError('');
     const set = (id, v) => setStatuses(s => ({ ...s, [id]: v }));
-    const done = await Promise.all(selected.map(async id => {
+    // At most two documents run at once: each already sends several chunks to Bedrock in
+    // parallel, and four at a time tripped the model's rate limit (ThrottlingException).
+    selected.forEach(id => set(id, { label: 'Queued', tone: 'grey' }));
+    const runOne = async id => {
       try {
-        set(id, { label: 'Queued', tone: 'grey' });
         const job = await startExtraction(id, modelId);
         const final = await pollJobUntilDone(job.job_id, (st, secs, job) => set(id, { label: `${job?.stage || st} · ${secs}s`, tone: 'blue' }));
         if (final.status !== 'completed') throw new Error(final.error || 'Job failed');
@@ -36,6 +39,14 @@ export default function NewExtraction({ docs, models, preselect, onClose, onDone
       } catch (e) {
         set(id, { label: e.message, tone: 'red' });
         return null;
+      }
+    };
+    const done = new Array(selected.length).fill(null);
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(MAX_RUNNING, selected.length) }, async () => {
+      while (next < selected.length) {
+        const i = next++;
+        done[i] = await runOne(selected[i]);
       }
     }));
     setRunning(false);
