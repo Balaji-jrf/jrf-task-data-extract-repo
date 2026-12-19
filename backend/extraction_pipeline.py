@@ -64,8 +64,12 @@ if not 1 <= MAX_PARALLEL_CHUNKS <= 8:
     raise ValueError("EXTRACTION_MAX_CONCURRENCY must be between 1 and 8")
 
 _bedrock_clients: dict[str, Any] = {}
-_RETRYABLE = {"ThrottlingException", "TooManyRequestsException", "ServiceUnavailableException",
-              "ModelNotReadyException", "InternalServerException"}
+_THROTTLE_CODES = {"ThrottlingException", "TooManyRequestsException", "ServiceUnavailableException"}
+_RETRYABLE = _THROTTLE_CODES | {"ModelNotReadyException", "InternalServerException"}
+# When a chunk is still throttled after converse()'s retries, extract_chunks puts it back,
+# lowers the concurrency by one and pauses new calls for THROTTLE_COOLDOWN_S x (times throttled).
+THROTTLE_REQUEUES = int(os.environ.get("THROTTLE_REQUEUES", "5"))
+THROTTLE_COOLDOWN_S = float(os.environ.get("THROTTLE_COOLDOWN_S", "20"))
 
 
 def _bedrock(region: str):
@@ -80,7 +84,7 @@ def _bedrock(region: str):
 
 
 def converse(model_id: str, system_text: str, user_text: str, max_tokens: int = 2500,
-             attempts: int = 5) -> tuple[str, dict]:
+             attempts: int = 6) -> tuple[str, dict]:
     """Converse call with jittered backoff on throttling. Returns (text, usage)."""
     cfg = get_model(model_id)
     client = _bedrock(cfg["region"])
@@ -102,7 +106,7 @@ def converse(model_id: str, system_text: str, user_text: str, max_tokens: int = 
             code = exc.response.get("Error", {}).get("Code", "")
             if code not in _RETRYABLE or attempt == attempts - 1:
                 raise
-            sleep = min(2 ** (attempt + 1), 20) + random.uniform(0, 1.5)
+            sleep = min(2 ** (attempt + 1), 30) + random.uniform(0, 2)
             _LOG.info("Bedrock %s (attempt %d); retrying in %.1fs", code, attempt + 1, sleep)
             time.sleep(sleep)
     return "", {}
@@ -584,26 +588,49 @@ def extract_chunks(chunks: list[dict], model_id: str, themes: list[dict], done: 
     _bedrock(get_model(model_id)["region"])
     _LOG.info("Extracting %d/%d chunks with %s (concurrency %d)", len(pending), len(chunks), model_id, workers)
 
+    throttled: dict[str, int] = {}
+    resume_at = 0.0  # no new chunk starts before this time (cool-down after throttling)
+
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="extract") as pool:
         queue = list(pending)
         running = {}
         while queue or running:
-            while queue and len(running) < workers and not (should_stop and should_stop()):
+            stopping = bool(should_stop and should_stop())
+            if not running and queue and not stopping and time.time() < resume_at:
+                time.sleep(min(1.0, resume_at - time.time()))
+                continue
+            while queue and len(running) < workers and time.time() >= resume_at and not stopping:
                 chunk = queue.pop(0)
                 running[pool.submit(_extract_one, chunk, model_id, system, theme_ids)] = chunk
             if not running:
                 break
-            finished, _ = wait(list(running), return_when=FIRST_COMPLETED)
+            finished, _ = wait(list(running), timeout=1.0, return_when=FIRST_COMPLETED)
             for fut in finished:
                 chunk = running.pop(fut)
+                key = str(chunk["chunk_index"])
                 try:
-                    done[str(chunk["chunk_index"])] = fut.result()
-                except ClientError:
-                    raise
+                    done[key] = fut.result()
+                except ClientError as exc:
+                    code = exc.response.get("Error", {}).get("Code", "")
+                    if code not in _THROTTLE_CODES:
+                        raise
+                    # Bedrock is still refusing after converse()'s own backoff. Keep every chunk
+                    # already done, put this one back, slow down and try again later. Only give
+                    # up when the same chunk has been throttled this way too many times.
+                    throttled[key] = throttled.get(key, 0) + 1
+                    if throttled[key] > THROTTLE_REQUEUES:
+                        raise
+                    workers = max(1, workers - 1)
+                    pause = min(THROTTLE_COOLDOWN_S * throttled[key], 120) + random.uniform(0, 3)
+                    resume_at = max(resume_at, time.time() + pause)
+                    queue.insert(0, chunk)
+                    _LOG.warning("Chunk %s throttled (%s, %d time(s)); concurrency now %d, pausing %.0fs",
+                                 key, code, throttled[key], workers, pause)
+                    continue
                 except Exception as exc:  # malformed output etc.: record and move on
                     _LOG.warning("Chunk %s failed: %s", chunk["chunk_index"], exc)
-                    done[str(chunk["chunk_index"])] = {"themes": [], "evidence": [], "entities": [], "relationships": [],
-                                                       "events": [], "governance": [], "stats": {"error": str(exc)[:200]}}
+                    done[key] = {"themes": [], "evidence": [], "entities": [], "relationships": [],
+                                 "events": [], "governance": [], "stats": {"error": str(exc)[:200]}}
                 if on_progress:
                     on_progress(len(done), len(chunks))
     return done
